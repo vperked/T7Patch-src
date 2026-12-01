@@ -206,9 +206,18 @@ if ($Load) {
     & git push
     if ($LASTEXITCODE -ne 0) { throw "git push failed ($LASTEXITCODE) - the release was not created." }
 
+    # gh refuses when no default repository is set, so name it outright.
+    # Derived from the origin remote: no hardcoded owner, and a fork works.
+    $originUrl = & git remote get-url origin
+    if ($LASTEXITCODE -ne 0) { throw "could not read the 'origin' remote." }
+    if ($originUrl -notmatch 'github\.com[:/](?<owner>[^/]+)/(?<name>[^/]+?)(\.git)?\s*$') {
+        throw "could not work out the GitHub repository from '$originUrl'."
+    }
+    $repo = "$($Matches['owner'])/$($Matches['name'])"
+
     # Not a draft and not a prerelease: releases/latest skips both, and the
     # settings window asks for exactly that endpoint.
-    & gh release create $tag $zipPath --title "T7 Patch $version" --notes-file $notesPath
+    & gh release create $tag $zipPath --repo $repo --title "T7 Patch $version" --notes-file $notesPath
     if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
 
     Write-Host "Released $tag -> https://github.com/vperked/T7Patch-src/releases/tag/$tag"
