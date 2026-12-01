@@ -115,7 +115,7 @@ inline constexpr std::string_view legit_packets[] = {
 #endif
 #define PATCH_CONFIG_LOCATION "t7patch.conf"
 #define ZBR_WINDOW_TEXT "Call of Duty: Black Ops III (community patch by serious)"
-#define ZBR_VERSION_FULL "Patch 3.11 - updated by perked"
+#define ZBR_VERSION_FULL "Patch 3.12 - updated by perked"
 #define SPOOF_OWNERSHIP false
 #define SPOOF_RANKED false
 
