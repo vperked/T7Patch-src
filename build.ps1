@@ -10,6 +10,8 @@
 #                                  dist\README.txt, dist\LICENSE-MinHook.txt
 #   .\build.ps1 -Zip            -> also dist\T7Patch-<version>.zip
 #   .\build.ps1 -NoGui          -> skip the settings window
+#   .\build.ps1 -Load          -> bump the version, build, commit, push and
+#                                  publish a GitHub release of the result
 #   .\build.ps1 -Output C:\x.dll  (custom paths skip the dist packaging)
 #
 # Intermediate files (version header, compiled resources) go to build\.
@@ -18,7 +20,8 @@ param(
     [string]$Output = "dist\T7Patch.dll",
     [string]$GuiOutput = "dist\T7PatchSettings.exe",
     [switch]$NoGui,
-    [switch]$Zip
+    [switch]$Zip,
+    [switch]$Load
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,6 +31,44 @@ foreach ($tool in "go", "gcc", "g++") {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
         throw "'$tool' was not found on PATH."
     }
+}
+
+# --- -Load: bump the version, then publish a release at the end ----------------
+# The bump happens before the version is read below, so everything this build
+# produces already carries the new number. Publishing waits until after the
+# build, so a broken build never leaves a committed bump behind.
+if ($Load) {
+    if ($NoGui) { throw "-Load builds a release, so it cannot be used with -NoGui." }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        throw "-Load needs 'git' on PATH."
+    }
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+        throw "-Load needs the GitHub CLI ('gh') on PATH."
+    }
+    $null = & gh auth token
+    if ($LASTEXITCODE -ne 0) { throw "-Load needs 'gh auth login' first." }
+
+    $dirty = & git status --porcelain
+    if ($LASTEXITCODE -ne 0) { throw "-Load needs this to be a git repository." }
+    if ($dirty) {
+        throw ("-Load needs a clean working tree: a release has to point at a commit, " +
+               "and anything uncommitted would not be in it. Commit or stash first.")
+    }
+
+    $header = Get-Content "src\framework.h" -Raw
+    if ($header -notmatch 'ZBR_VERSION_FULL\s+"Patch\s+(\d+)\.(\d+)') {
+        throw "Could not read the version from ZBR_VERSION_FULL in src\framework.h."
+    }
+    $loadMajor = [int]$Matches[1]
+    $loadMinor = [int]$Matches[2] + 1
+    $header = $header -replace '(ZBR_VERSION_FULL\s+"Patch\s+)\d+\.\d+', "`${1}$loadMajor.$loadMinor"
+    # WriteAllText, not Set-Content: keeps the file UTF-8 with no BOM.
+    [System.IO.File]::WriteAllText(
+        (Join-Path $PSScriptRoot "src\framework.h"),
+        $header,
+        (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "Version bumped to $loadMajor.$loadMinor"
+    $Zip = $true
 }
 
 $env:CGO_ENABLED = "1"
@@ -101,6 +142,16 @@ if (-not $NoGui) {
         "-lwinhttp")   # winhttp: the settings window checks GitHub for a newer release
     $guiInputs = @("gui\main.cpp", "gui\config.cpp", "gui\inject.cpp")
     if ($hasWindres) { $guiInputs += $guiResource }
+
+    # The settings window holds its own exe open, so the linker cannot replace
+    # it: "cannot open output file ... Permission denied". Close it first.
+    $guiName = [IO.Path]::GetFileNameWithoutExtension($GuiOutput)
+    $openCopies = @(Get-Process -Name $guiName -ErrorAction SilentlyContinue)
+    if ($openCopies.Count -gt 0) {
+        Write-Host "Closing $($openCopies.Count) running $guiName..."
+        $openCopies | Stop-Process -Force
+        Start-Sleep -Milliseconds 400
+    }
     & g++ @guiFlags @guiInputs "-o" $GuiOutput @guiLibs
     if ($LASTEXITCODE -ne 0) { throw "g++ (gui) failed ($LASTEXITCODE)" }
 
@@ -125,4 +176,40 @@ if ($packaging) {
         Compress-Archive -Path $files -DestinationPath $zipPath -Force
         Write-Host "Packed $zipPath"
     }
+}
+
+# --- -Load: commit the bump, push, and publish the release ---------------------
+if ($Load) {
+    if (-not $packaging) { throw "-Load needs the default dist\ output." }
+    $tag = "v$version"
+    $zipPath = "dist\T7Patch-$version.zip"
+    if (-not (Test-Path $zipPath)) { throw "Expected $zipPath; the build did not produce it." }
+
+    # Release notes: the commit subjects since the last tag.
+    $previous = & git describe --tags --abbrev=0
+    if ($LASTEXITCODE -eq 0 -and $previous) {
+        $log = & git log --pretty=format:"- %s" "$previous..HEAD"
+    } else {
+        $log = & git log --pretty=format:"- %s" -n 20
+    }
+    $notesPath = "build\release-notes.md"
+    if ($log) {
+        ($log -join "`r`n") | Set-Content $notesPath -Encoding utf8
+    } else {
+        "T7 Patch $version" | Set-Content $notesPath -Encoding utf8
+    }
+
+    & git add "src\framework.h"
+    if ($LASTEXITCODE -ne 0) { throw "git add failed ($LASTEXITCODE)" }
+    & git commit -m "Release $version"
+    if ($LASTEXITCODE -ne 0) { throw "git commit failed ($LASTEXITCODE)" }
+    & git push
+    if ($LASTEXITCODE -ne 0) { throw "git push failed ($LASTEXITCODE) - the release was not created." }
+
+    # Not a draft and not a prerelease: releases/latest skips both, and the
+    # settings window asks for exactly that endpoint.
+    & gh release create $tag $zipPath --title "T7 Patch $version" --notes-file $notesPath
+    if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+
+    Write-Host "Released $tag -> https://github.com/vperked/T7Patch-src/releases/tag/$tag"
 }
