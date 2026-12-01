@@ -777,10 +777,14 @@ namespace
         stats_unlock::SetSelection(selection);
 
         // Queued here, performed on a game thread: see stats_unlock.
+        // Switching unlock profile on always writes; while it stays on, an edit
+        // that leaves the stats request unchanged does not repeat the write.
+        static bool wasUnlockProfileOn = false;
         if (user_config.unlockprofile)
         {
-            stats_unlock::Request();
+            stats_unlock::Request(!wasUnlockProfileOn);
         }
+        wasUnlockProfileOn = user_config.unlockprofile;
         SetNetworkPassword(user_config.networkpassword.c_str());
     }
 

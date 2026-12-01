@@ -42,7 +42,20 @@ namespace
 	}
 
 	std::atomic<bool> g_pending{ false };
-	std::atomic<bool> g_doneThisSession{ false };
+	// Forces the next request to write even if it matches the last one.
+	std::atomic<bool> g_force{ false };
+	// What the last successful write carried out. Touched only by DrainPending
+	// (the game thread), so it needs no lock.
+	bool g_hasWritten = false;
+	stats_unlock::Selection g_lastWritten;
+	stats_ddl::Tree g_lastWrittenTree = stats_ddl::Tree::Auto;
+
+	bool sameRequest(const stats_unlock::Selection& a, const stats_unlock::Selection& b)
+	{
+		return a.items == b.items && a.levels == b.levels && a.pro == b.pro && a.bits == b.bits &&
+			a.music == b.music && a.upload == b.upload && a.weaponLevel == b.weaponLevel &&
+			a.custom == b.custom;
+	}
 	// The stats tree does not exist until the player is actually in a mode, so
 	// a queued write keeps trying rather than failing once.
 	std::atomic<unsigned> g_attempts{ 0 };
@@ -218,9 +231,11 @@ namespace
 	}
 
 	// Applies the user's `path=value` list. Returns how many leaves were
-	// written, and names the first entry that did not parse.
+	// written, names the first entry that did not parse, and counts the entries
+	// that parsed but wrote nothing (a path the tree refused), so "0 custom
+	// writes" can be told apart from "no custom entries".
 	int applyCustom(void* context, void* root, const std::string& spec,
-		std::string& firstBadEntry)
+		std::string& firstBadEntry, std::string& firstEmptyEntry, int& emptyEntries)
 	{
 		int writes = 0;
 		std::size_t start = 0;
@@ -278,7 +293,14 @@ namespace
 				}
 				continue;
 			}
-			writes += applyPath(context, root, steps, 0, value);
+			const int entryWrites = applyPath(context, root, steps, 0, value);
+			if (entryWrites == 0)
+			{
+				++emptyEntries;
+				if (firstEmptyEntry.empty())
+					firstEmptyEntry = entry;
+			}
+			writes += entryWrites;
 		}
 		return writes;
 	}
@@ -316,11 +338,10 @@ namespace
 		return LiveStats_Core_GetStableDDLContext(CONTROLLER_INDEX_0, mode);
 	}
 
-	bool applyUnlocks()
+	bool applyUnlocks(const stats_unlock::Selection& chosen, stats_ddl::Tree want)
 	{
 		// `statsmode` in t7patch.conf: a named tree is written only to the session
 		// mode whose tree identifies as that one; auto uses whatever the game is in.
-		const stats_ddl::Tree want = stats_ddl::TargetTree().load();
 		stats_ddl::TreeSlot slot;
 		if (!stats_ddl::FindTree(want, slot))
 		{
@@ -347,7 +368,6 @@ namespace
 		const char* const rootSource = slot.rootSource;
 		const stats_ddl::Tree tree = slot.tree;
 
-		const stats_unlock::Selection chosen = selection();
 		bool wantItemArray = chosen.items || chosen.levels || chosen.pro;
 
 		void* stable = stableContextFor(mode);
@@ -436,17 +456,26 @@ namespace
 		}
 
 		std::string badEntry;
+		std::string emptyEntry;
+		int emptyEntries = 0;
 		const int customWrites = chosen.custom.empty()
-			? 0 : applyCustom(context, root, chosen.custom, badEntry);
+			? 0 : applyCustom(context, root, chosen.custom, badEntry, emptyEntry, emptyEntries);
 
-		char message[384]{};
+		char message[512]{};
+		char emptyNote[160]{};
+		if (emptyEntries > 0)
+		{
+			snprintf(emptyNote, sizeof(emptyNote), ". %d custom entr%s wrote nothing (the tree refused the path), first: %s",
+				emptyEntries, emptyEntries == 1 ? "y" : "ies", emptyEntry.c_str());
+		}
 		snprintf(message, sizeof(message),
 			"%s mode %d (%s tree): %d purchased, %d at level %d, %d pro flags, %d unlock bytes, "
-			"%d custom writes%s%s%s",
+			"%d custom writes%s%s%s%s",
 			rootSource, mode, stats_ddl::TreeName(tree), items, levels, chosen.weaponLevel, pros, bits, customWrites,
 			stable ? " (both contexts)" : "",
 			badEntry.empty() ? "" : ". Could not parse: ",
-			badEntry.empty() ? "" : badEntry.c_str());
+			badEntry.empty() ? "" : badEntry.c_str(),
+			emptyNote);
 		const bool wrote = items > 0 || levels > 0 || pros > 0 || bits > 0 || customWrites > 0;
 
 		// Make it stick: without this the tree is only changed in memory and
@@ -473,8 +502,16 @@ namespace stats_unlock
 		g_selection = chosen;
 	}
 
-	void Request()
+	void Request(bool force)
 	{
+		if (force)
+		{
+			g_force.store(true, std::memory_order_release);
+		}
+		// A new request gets the full retry budget; a leftover count from an
+		// earlier one must not make it give up early.
+		g_attempts.store(0, std::memory_order_release);
+		g_nextAttemptTick.store(0, std::memory_order_release);
 		g_pending.store(true, std::memory_order_release);
 	}
 
@@ -484,9 +521,23 @@ namespace stats_unlock
 		{
 			return;
 		}
-		if (g_doneThisSession.load(std::memory_order_acquire))
+
+		const Selection chosen = selection();
+		const stats_ddl::Tree want = stats_ddl::TargetTree().load();
+		if (g_force.load(std::memory_order_acquire))
+		{
+			g_hasWritten = false;
+		}
+
+		// The config is re-read (and this requested again) on every edit, so a
+		// request identical to the last write is not repeated: that would write and
+		// upload again for every unrelated setting change. Anything different, or a
+		// fresh "unlock profile", writes again - and a skip says so.
+		if (g_hasWritten && g_lastWrittenTree == want && sameRequest(chosen, g_lastWritten))
 		{
 			g_pending.store(false, std::memory_order_release);
+			setReport("nothing new to write: these settings were already written this session "
+				"(change an entry, or switch unlock profile off and on, to write again)");
 			return;
 		}
 
@@ -499,9 +550,12 @@ namespace stats_unlock
 		}
 		g_nextAttemptTick.store(now + kRetryIntervalMs, std::memory_order_release);
 
-		if (applyUnlocks())
+		if (applyUnlocks(chosen, want))
 		{
-			g_doneThisSession.store(true, std::memory_order_release);
+			g_lastWritten = chosen;
+			g_lastWrittenTree = want;
+			g_hasWritten = true;
+			g_force.store(false, std::memory_order_release);
 			g_pending.store(false, std::memory_order_release);
 			return;
 		}
@@ -509,6 +563,7 @@ namespace stats_unlock
 		if (g_attempts.fetch_add(1, std::memory_order_acq_rel) + 1 >= kMaxAttempts)
 		{
 			g_pending.store(false, std::memory_order_release);
+			g_force.store(false, std::memory_order_release);
 			char message[160]{};
 			snprintf(message, sizeof(message),
 				"gave up after %u attempts - the stats tree never appeared",

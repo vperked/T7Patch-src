@@ -173,6 +173,7 @@ if ($packaging) {
         $files = @("dist\T7Patch.dll", "dist\README.txt", "dist\LICENSE-MinHook.txt")
         if (-not $NoGui) { $files += "dist\T7PatchSettings.exe" }
         $zipPath = "dist\T7Patch-$version.zip"
+        Get-ChildItem "dist" -Filter "T7Patch-*.zip" | Remove-Item -Force   # older versions
         Compress-Archive -Path $files -DestinationPath $zipPath -Force
         Write-Host "Packed $zipPath"
     }
@@ -185,15 +186,24 @@ if ($Load) {
     $zipPath = "dist\T7Patch-$version.zip"
     if (-not (Test-Path $zipPath)) { throw "Expected $zipPath; the build did not produce it." }
 
-    # Release notes: the commit subjects since the last tag.
+    # Release notes: the commit subjects since the previous release.
+    #
+    # The tags are created by `gh release create`, which makes them on the
+    # server - a clone that has never fetched them sees no tags at all, and
+    # a naive fallback then lists the entire history. So fetch first.
+    & git fetch --tags --quiet
     $previous = & git describe --tags --abbrev=0
     if ($LASTEXITCODE -eq 0 -and $previous) {
-        $log = & git log --pretty=format:"- %s" "$previous..HEAD"
+        $log = @(& git log --pretty=format:"- %s" "$previous..HEAD")
     } else {
-        $log = & git log --pretty=format:"- %s" -n 20
+        # Genuinely the first release: this commit only, never the backlog.
+        $log = @(& git log --pretty=format:"- %s" -n 1)
     }
+    # Drop the bump commits this script writes itself; they are not news.
+    $log = @($log | Where-Object { $_ -notmatch '^- Release \d+\.\d+$' })
+
     $notesPath = "build\release-notes.md"
-    if ($log) {
+    if ($log.Count -gt 0) {
         ($log -join "`r`n") | Set-Content $notesPath -Encoding utf8
     } else {
         "T7 Patch $version" | Set-Content $notesPath -Encoding utf8
@@ -217,7 +227,9 @@ if ($Load) {
 
     # Not a draft and not a prerelease: releases/latest skips both, and the
     # settings window asks for exactly that endpoint.
-    & gh release create $tag $zipPath --repo $repo --title "T7 Patch $version" --notes-file $notesPath
+    # The loose binaries go up beside the zip so the settings window can
+    # update itself with a plain download - it has no unzip of its own.
+    & gh release create $tag $zipPath $Output $GuiOutput --repo $repo --title "T7 Patch $version" --notes-file $notesPath
     if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
 
     Write-Host "Released $tag -> https://github.com/vperked/T7Patch-src/releases/tag/$tag"

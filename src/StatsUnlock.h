@@ -45,8 +45,11 @@ namespace stats_unlock
 
 	void SetSelection(const Selection& selection);
 
-	// Queues a write. Safe to call from any thread, repeatedly.
-	void Request();
+	// Queues a write. Safe to call from any thread, repeatedly. A request whose
+	// settings match the last successful write this session is skipped (with a
+	// report line), so re-requesting on every config edit costs nothing; pass
+	// `force` to write again regardless.
+	void Request(bool force = false);
 
 	// Performs a queued write. Must be called on a game thread.
 	void DrainPending();

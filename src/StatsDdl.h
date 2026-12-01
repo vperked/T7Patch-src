@@ -17,6 +17,19 @@
 //                                    survived and index 1 crashed the game.
 //   a name where an index is due  -> the pointer is truncated to an int.
 //
+// Arrays come in two kinds, and the walk only handles one of them by index:
+//
+//   plain arrays        itemstats, unlocks, musicunlocks, statshash, ...
+//                       the member's field at +0x3C is -1; the walk takes an int.
+//   enum-indexed arrays playerstatslist (globalstats_e), higheststats, ...
+//                       +0x3C holds the enum's index; the walk expects the enum
+//                       value's NAME here, and an int is read as a string.
+//
+// An enum-indexed array can still be indexed by number through the game's
+// DDL_MoveToIndex (RVA 0x14279C0, which only checks index < length), so Walk()
+// uses that for them. Both predicates and the move were read from the running
+// September 2026 game, and the +0x3C values from the loaded mp/zm/cp assets.
+//
 // Walk() below makes one call per component and checks the kind against the
 // same predicate first, so a path that does not match the tree fails with
 // `false` instead of taking the game down. The predicate and the walk were
@@ -56,8 +69,13 @@ namespace stats_ddl
 	{
 		using NodeTakesIndex = bool(__fastcall*)(const void* cursor);
 		using WalkFn = bool(__fastcall*)(void* parent, void* out, int count, ...);
+		using MoveToIndexFn = bool(__fastcall*)(void* from, void* to, int index);
 
+		// Plain array awaiting an index (the walk's own test).
 		inline const auto takesIndex = reinterpret_cast<NodeTakesIndex>(REBASE(0x1427860));
+		// Enum-indexed array awaiting an index (the walk would want a name here).
+		inline const auto takesEnumIndex = reinterpret_cast<NodeTakesIndex>(REBASE(0x1427890));
+		inline const auto moveToIndex = reinterpret_cast<MoveToIndexFn>(REBASE(0x14279C0));
 		inline const auto walk = reinterpret_cast<WalkFn>(REBASE(0x24A9A90));
 	}
 
@@ -81,18 +99,27 @@ namespace stats_ddl
 		{
 			const Component& step = path[i];
 
-			// The kind must match what the node is waiting for, or the game
-			// misreads the component (see the header comment).
-			if (step.isIndex() != ExpectsIndex(from))
-				return false;
+			const bool takesIndex = ExpectsIndex(from);
 
-			// The game bounds-checks an index above but not below.
-			if (step.isIndex() && step.index < 0)
-				return false;
+			bool ok = false;
+			if (step.isIndex())
+			{
+				// The game bounds-checks an index above but not below.
+				if (step.index < 0)
+					return false;
 
-			const bool ok = step.isIndex()
-				? detail::walk(from, out.get(), 1, step.index)
-				: detail::walk(from, out.get(), 1, step.name);
+				if (takesIndex)
+					ok = detail::walk(from, out.get(), 1, step.index);
+				else if (detail::takesEnumIndex(from))
+					ok = detail::moveToIndex(from, out.get(), step.index);   // playerstatslist[N]
+				// else: the node is not an array; the integer would be read as a name.
+			}
+			else if (!takesIndex)
+			{
+				// A name is fine wherever the game is not waiting for an int index
+				// (an enum-indexed array reads the enum value's name here).
+				ok = detail::walk(from, out.get(), 1, step.name);
+			}
 			if (!ok)
 				return false;
 
