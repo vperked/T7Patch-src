@@ -16,6 +16,7 @@
 #include "theme.h"
 #include "StatNames.h"
 #include "StatNamesCp.h"
+#include "version.h"   // written by build.ps1
 
 #include <shellapi.h>
 #include <windowsx.h>
@@ -37,8 +38,13 @@
 
 namespace
 {
-	// Keep in step with ZBR_VERSION_FULL in src/framework.h.
-	constexpr const wchar_t* kVersionLabel = L"Version 3.10 · updated by perked";
+	// The version comes from build\version.h, which build.ps1 writes from
+	// ZBR_VERSION_FULL in src/framework.h, so it cannot fall behind the release
+	// and make the update check report an update that is not there.
+#define T7_WIDE_STR2(x) L"" #x
+#define T7_WIDE_STR(x) T7_WIDE_STR2(x)
+	constexpr const wchar_t* kVersionLabel =
+		L"Version " T7_WIDE_STR(T7_VER_MAJOR) L"." T7_WIDE_STR(T7_VER_MINOR) L" · updated by perked";
 
 	// Layout is in logical pixels at 96 DPI; scale() converts to the monitor.
 	constexpr int kWindowWidth = 600;

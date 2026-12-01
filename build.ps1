@@ -158,7 +158,7 @@ if (-not $NoGui) {
     $guiFlags = @(
         "-std=c++20", "-O2", "-s", "-municode", "-mwindows", "-Wall",
         "-static-libstdc++", "-static-libgcc", "-D_CRT_SECURE_NO_WARNINGS",
-        "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00"
+        "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00", "-Ibuild"
     )
     $guiLibs = @("-lgdiplus", "-lgdi32", "-luser32", "-ladvapi32", "-lshell32", "-lole32",
         "-lwinhttp")   # winhttp: the settings window checks GitHub for a newer release
