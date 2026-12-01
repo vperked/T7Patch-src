@@ -9,7 +9,7 @@
       <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
       <Extensions>h;hh;hpp;hxx;h++;hm;inl;inc;ipp;xsd</Extensions>
     </Filter>
-    <Filter Include="Go Build">
+    <Filter Include="Build Scripts">
       <UniqueIdentifier>{6C1B2D5E-3F0A-4E5B-9C47-2B8E1D0F7A31}</UniqueIdentifier>
     </Filter>
     <Filter Include="third_party">
@@ -43,9 +43,7 @@
     <ClCompile Include="third_party\minhook\src\trampoline.c"><Filter>third_party</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <None Include="src\main.go"><Filter>Go Build</Filter></None>
-    <None Include="src\minhook_build.c"><Filter>Go Build</Filter></None>
-    <None Include="build.ps1"><Filter>Go Build</Filter></None>
-    <None Include="go.mod"><Filter>Go Build</Filter></None>
+    <None Include="src\minhook_build.c"><Filter>Build Scripts</Filter></None>
+    <None Include="build.ps1"><Filter>Build Scripts</Filter></None>
   </ItemGroup>
 </Project>

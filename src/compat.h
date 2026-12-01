@@ -2,7 +2,7 @@
 
 // Small portability and safety helpers shared by every translation unit.
 // Everything here compiles under both MSVC and MinGW-w64 GCC (the compiler
-// cgo uses when the DLL is built with `go build -buildmode=c-shared`).
+// build.ps1 uses for the DLL).
 
 // Target Windows 10 APIs (SRW locks, GetTickCount64, ...). MinGW defaults to XP,
 // and sets that default as soon as any standard header is included, so raise it

@@ -1,6 +1,5 @@
-// cgo only compiles C files that sit directly in the package directory, so the
-// vendored MinHook sources (third_party/minhook, BSD-2-Clause)
-// are pulled in through this single translation unit.
+// The vendored MinHook sources (third_party/minhook, BSD-2-Clause) are pulled
+// in through this single translation unit.
 //
 // The Visual Studio project compiles those files directly instead.
 

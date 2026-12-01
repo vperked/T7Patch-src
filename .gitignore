@@ -1,4 +1,4 @@
-# Build output (go build and Visual Studio)
+# Build output (build.ps1 and Visual Studio)
 /build/
 /dist/
 *.dll

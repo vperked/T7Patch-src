@@ -100,10 +100,8 @@
     <ClCompile Include="third_party\minhook\src\trampoline.c" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="src\main.go" />
     <None Include="src\minhook_build.c" />
     <None Include="build.ps1" />
-    <None Include="go.mod" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

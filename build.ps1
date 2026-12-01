@@ -1,8 +1,8 @@
-# Builds T7Patch.dll with the Go toolchain (cgo + MinGW-w64 GCC), plus the
+# Builds T7Patch.dll with MinGW-w64 GCC, plus the
 # T7PatchSettings.exe settings window (C++/Win32), and gathers the result into
 # dist\ ready to hand out.
 #
-# Requirements: Go 1.21+ and a 64-bit MinGW-w64 GCC (e.g. TDM-GCC, MSYS2
+# Requirements: a 64-bit MinGW-w64 GCC (e.g. TDM-GCC, MSYS2
 # mingw-w64-x86_64-gcc or WinLibs) with g++ and windres on PATH. Without windres
 # the build still works, just without the icon and file version info.
 #
@@ -27,7 +27,7 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-foreach ($tool in "go", "gcc", "g++") {
+foreach ($tool in "gcc", "g++") {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
         throw "'$tool' was not found on PATH."
     }
@@ -71,9 +71,6 @@ if ($Load) {
     $Zip = $true
 }
 
-$env:CGO_ENABLED = "1"
-$env:GOOS = "windows"
-$env:GOARCH = "amd64"
 
 New-Item -ItemType Directory -Force "build" | Out-Null
 
@@ -93,7 +90,7 @@ $version = "$verMajor.$verMinor"
 
 # --- Resources: icon and file version info -------------------------------------
 $hasWindres = [bool](Get-Command windres -ErrorAction SilentlyContinue)
-$dllResource = "src\t7patch_windows_amd64.syso"   # Go links any .syso in the package
+$dllResource = "src\t7patch_windows_amd64.syso"   # linked into the DLL below
 $guiResource = "build\app_res.o"
 
 function Build-Resource([string]$source, [string]$target) {
@@ -113,12 +110,37 @@ if ($hasWindres) {
 $outDir = Split-Path -Parent $Output
 if ($outDir) { New-Item -ItemType Directory -Force $outDir | Out-Null }
 
-go build -buildmode=c-shared -trimpath -ldflags "-s -w" -o $Output ./src
-if ($LASTEXITCODE -ne 0) { throw "go build failed ($LASTEXITCODE)" }
+# Built straight with MinGW g++. It used to go through `go build
+# -buildmode=c-shared`, but src\main.go is an empty wrapper and nothing calls
+# into Go, so that only linked the Go runtime into the DLL - which then started
+# six scheduler threads inside the game and roughly doubled the file size.
+# Flags are the ones the old #cgo lines in src\main.go set (the file is gone).
+$dllObjDir = "build\dll"
+New-Item -ItemType Directory -Force $dllObjDir | Out-Null
+Get-ChildItem $dllObjDir -Filter *.o -ErrorAction SilentlyContinue | Remove-Item
 
-# -buildmode=c-shared also writes a C header for Go exports; T7Patch has none.
-$header = [System.IO.Path]::ChangeExtension($Output, ".h")
-if (Test-Path $header) { Remove-Item $header }
+$cxxFlags = @("-std=c++20", "-O2", "-Wall", "-Wno-attributes", "-Wno-unknown-pragmas",
+    "-Wno-unused-variable", "-fno-strict-aliasing",
+    "-D_CRT_SECURE_NO_WARNINGS", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX")
+$ccFlags = @("-O2", "-Wall", "-Wno-attributes", "-Wno-unused-function")
+
+$dllObjects = @()
+foreach ($source in Get-ChildItem "src\*.cpp") {
+    $object = Join-Path $dllObjDir ($source.BaseName + ".o")
+    & g++ @cxxFlags -c $source.FullName -o $object
+    if ($LASTEXITCODE -ne 0) { throw "g++ failed on $($source.Name) ($LASTEXITCODE)" }
+    $dllObjects += $object
+}
+foreach ($source in Get-ChildItem "src\*.c") {
+    $object = Join-Path $dllObjDir ($source.BaseName + ".o")
+    & gcc @ccFlags -c $source.FullName -o $object
+    if ($LASTEXITCODE -ne 0) { throw "gcc failed on $($source.Name) ($LASTEXITCODE)" }
+    $dllObjects += $object
+}
+if ($hasWindres -and (Test-Path $dllResource)) { $dllObjects += $dllResource }
+
+& g++ -shared -s -o $Output @dllObjects -static -static-libgcc -static-libstdc++ -lntdll
+if ($LASTEXITCODE -ne 0) { throw "linking $Output failed ($LASTEXITCODE)" }
 
 Write-Host "Built $Output"
 

@@ -154,7 +154,7 @@ replaces anything on its own.
 ## Layout
 
 ```
-src/                    patch sources (C++), plus the Go/cgo build entry point
+src/                    patch sources (C++)
   dllmain.cpp           exports, exception-dispatcher hook, crash logging
   Protection.*          lobby/packet inspection, Steam hooks, t7patch.conf
   Hooks.cpp             MinHook detours and memory patches
@@ -165,8 +165,7 @@ src/                    patch sources (C++), plus the Go/cgo build entry point
   StatsSchema.h         the stats DDL mirrored as structs and members
   GameBuild.h offsets.h supported game builds and addresses
   StatsKeys.h           player stat keys recovered from mp_stats.ddl
-  main.go               `package main` for go build -buildmode=c-shared
-  minhook_build.c       compiles third_party/minhook under cgo
+  minhook_build.c       compiles third_party/minhook as C
 docs/mp_stats_ddl.md    stats DDL schema (stat keys, unlock paths)
 gui/                    T7PatchSettings.exe, the settings window (C++/Win32)
   main.cpp              the whole window: layout, painting, hit testing
@@ -238,7 +237,7 @@ Anything else in the file counts as `auto`. The tree layouts and stat names
 
 ## Building
 
-**Go (MinGW-w64 GCC via cgo)** — needs Go 1.21+ and a 64-bit MinGW-w64 `gcc`/`g++` on PATH:
+**MinGW-w64 GCC** — needs a 64-bit MinGW-w64 `gcc`/`g++` on PATH (and `windres` for the icon):
 
 ```powershell
 .\build.ps1          # -> dist\T7Patch.dll, dist\T7PatchSettings.exe, README.txt, MinHook licence
@@ -260,8 +259,11 @@ icon, edit `assets\make_icon.py` and run `python assets\make_icon.py`.
 
 **Visual Studio** — open `T7Patch.slnx`, build `Release|x64` (→ `build\Release\T7Patch.dll`; this build has no icon or version resource).
 
-Note: a Go-built DLL hosts the Go runtime and cannot be safely unloaded with
-`FreeLibrary`; use the MSVC build if your loader frees the DLL after `Unload()`.
+The DLL is built straight with g++ (it used to go through `go build
+-buildmode=c-shared`, which linked the Go runtime in for no reason and started
+six idle threads inside the game). It no longer hosts a runtime, which is what
+used to make it unsafe to `FreeLibrary`; unloading it after `Unload()` has not
+been tested since.
 
 ## Cutting a release
 
