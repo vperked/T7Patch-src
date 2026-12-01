@@ -1,0 +1,12 @@
+// Resources for T7PatchSettings.exe: the application icon and version info.
+// The icon is resource 1, which Windows uses for the exe in Explorer, the
+// taskbar and the alt-tab list.
+
+#define T7_FILE_TYPE        VFT_APP
+#define T7_FILE_DESCRIPTION "T7 Patch Settings"
+#define T7_INTERNAL_NAME    "T7PatchSettings"
+#define T7_ORIGINAL_NAME    "T7PatchSettings.exe"
+
+1 ICON "t7patch.ico"
+
+#include "version.rc"

@@ -1,0 +1,9 @@
+// Version info for T7Patch.dll (what Explorer shows under Properties > Details).
+// Linked into the Go/cgo build as src\t7patch_windows_amd64.syso.
+
+#define T7_FILE_TYPE        VFT_DLL
+#define T7_FILE_DESCRIPTION "T7 Patch - Black Ops III community patch"
+#define T7_INTERNAL_NAME    "T7Patch"
+#define T7_ORIGINAL_NAME    "T7Patch.dll"
+
+#include "version.rc"

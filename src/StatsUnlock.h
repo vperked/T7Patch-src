@@ -1,0 +1,56 @@
+#pragma once
+
+// Writes unlocks into the running game's stats DDL.
+//
+// This is a different thing from Protection::IsUnlockAllEnabled, which only
+// lies to the game's ownership queries. Here the stats tree the game is
+// actually holding gets modified, and what gets written is up to the user:
+// each category below is a separate choice, plus a free-form list of DDL
+// paths for anything this does not cover.
+//
+// Nothing here writes a file or uploads anything. The game owns when it saves
+// and when it syncs with Demonware; if it does either after this runs, it
+// carries these values with it.
+//
+// The write has to happen on a game thread, so Request() only queues it and
+// DrainPending() - called from a hook that already runs on the main thread -
+// performs it, retrying until the stats tree exists.
+
+#include <string>
+
+namespace stats_unlock
+{
+	// What to write. Defaults match "unlock the items, leave progression
+	// alone": owning everything, at full weapon level, without touching rank.
+	struct Selection
+	{
+		bool items = true;    // itemstats[*]/purchased
+		bool levels = true;   // itemstats[*]/plevel + xp
+		bool pro = true;      // itemstats[*]/isproversionunlocked[*]
+		bool bits = true;     // unlocks[*]
+		bool music = true;    // musicunlocks[*]
+		// Anything else, as `path=value` entries separated by ';' or ',':
+		//
+		//   playerstatslist[641]/statvalue=55 ; itemstats[*]/markedold=0
+		//
+		// A component is `name`, `name[index]` or `name[*]`, where `[*]`
+		// repeats until the array runs out. One `[*]` per entry.
+		std::string custom;
+		// Weapon level written when `levels` is on, 0..15.
+		int weaponLevel = 15;
+		// Push the result up to Demonware so it survives the session. The
+		// game saves locally on its own schedule either way.
+		bool upload = true;
+	};
+
+	void SetSelection(const Selection& selection);
+
+	// Queues a write. Safe to call from any thread, repeatedly.
+	void Request();
+
+	// Performs a queued write. Must be called on a game thread.
+	void DrainPending();
+
+	// What the last attempt did, for the settings window to read back.
+	std::string LastReport();
+}

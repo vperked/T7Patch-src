@@ -1,0 +1,537 @@
+#include "framework.h"
+#include "StatsUnlock.h"
+#include "StatsKeys.h"
+#include "ReportLog.h"
+#include "StatsDdl.h"
+
+#include <atomic>
+#include <vector>
+
+// The DDL write API, recovered from the game's own code. Reading and walking
+// go through stats_ddl::Walk (StatsDdl.h), which checks every path component
+// against what the tree expects; this file only adds the read and the write:
+//
+//   root -> the item array          Walk(root, cursor, {Name("ItemStats")})
+//   element i, then its member      Walk(cursor, leaf, {Index(i), Name("purchased")})
+//   named member, then element i    Walk(root, leaf, {Name("demonwareFlags"), Index(i)})
+//   write it                        DDL_WriteUInt(&leaf, context, value)
+//
+// Observed at live RVAs 0x24A9800 (SetUInt) and 0x24A8DC0 (GetUInt) on the
+// September build, and at the February RVAs below through REBASE. The stats
+// root for a session mode comes from the getter the game itself uses for
+// ItemStats, with LiveStats_Core_GetRootDDLState as a fallback.
+namespace
+{
+	using DdlGetUInt = unsigned int(__fastcall*)(void* cursor, void* context);
+	using DdlSetUInt = __int64(__fastcall*)(void* cursor, void* context, int value);
+	using StatsRootForMode = void* (__fastcall*)(int mode);
+
+	const auto DDL_ReadUInt = reinterpret_cast<DdlGetUInt>(REBASE(0x24A9480));
+	const auto DDL_WriteUInt = reinterpret_cast<DdlSetUInt>(REBASE(0x24A9EC0));
+	const auto LiveStats_StatsRootForMode = reinterpret_cast<StatsRootForMode>(REBASE(0x1E92890));
+
+	using stats_ddl::Cursor;
+	using stats_ddl::Index;
+	using stats_ddl::Name;
+
+	// The stats file the root members live in, as the game passes it.
+	constexpr int kStatsFileType = 1;
+
+	SRWLOCK g_selectionLock = SRWLOCK_INIT;
+	stats_unlock::Selection g_selection;
+
+	stats_unlock::Selection selection()
+	{
+		const t7::SharedLock lock(g_selectionLock);
+		return g_selection;
+	}
+
+	std::atomic<bool> g_pending{ false };
+	std::atomic<bool> g_doneThisSession{ false };
+	// The stats tree does not exist until the player is actually in a mode, so
+	// a queued write keeps trying rather than failing once.
+	std::atomic<unsigned> g_attempts{ 0 };
+	std::atomic<unsigned long long> g_nextAttemptTick{ 0 };
+	constexpr unsigned kMaxAttempts = 180;
+	constexpr unsigned long long kRetryIntervalMs = 1000;
+	// The write retries once a second until the stats tree exists; the report
+	// logs only changes, and to disk too because the settings window reads it
+	// back (OutputDebugString is invisible without a debugger attached).
+	t7::StatusReport g_report{ "not run yet", "unlocks: " };
+
+	void setReport(const std::string& text)
+	{
+		g_report.set(text);
+	}
+
+	// parent -> named member (a scalar or a whole array).
+	bool walkMember(void* parent, Cursor& out, const char* name)
+	{
+		return name && stats_ddl::Walk(parent, out, { Name(name) });
+	}
+
+	// parent -> named member -> element index.
+	bool walkElement(void* parent, Cursor& out, const char* name, int index)
+	{
+		return name && stats_ddl::Walk(parent, out, { Name(name), Index(index) });
+	}
+
+	// element cursor -> index -> named member, the shape the game uses to
+	// reach itemstats[i]/purchased.
+	bool walkIndexedMember(void* arrayCursor, Cursor& out, int index, const char* name)
+	{
+		return name && stats_ddl::Walk(arrayCursor, out, { Index(index), Name(name) });
+	}
+
+	void* g_alsoWriteTo = nullptr;   // the stable context, when it differs
+
+	bool writeLeaf(void* context, Cursor& leaf, int value)
+	{
+		DDL_WriteUInt(leaf.get(), context, value);
+		if (g_alsoWriteTo)
+		{
+			DDL_WriteUInt(leaf.get(), g_alsoWriteTo, value);
+		}
+		return true;
+	}
+
+	// Writes itemstats[index]/<name>, going through the array cursor the way
+	// the game does.
+	bool writeItemMember(void* context, Cursor& itemArray, int index,
+		const char* name, int value)
+	{
+		Cursor leaf;
+		if (!walkIndexedMember(itemArray.get(), leaf, index, name))
+		{
+			return false;
+		}
+		return writeLeaf(context, leaf, value);
+	}
+
+	// One component of a user-written path: `name`, `name[7]` or `name[*]`.
+	struct PathStep
+	{
+		std::string name;
+		bool indexed = false;
+		bool wildcard = false;
+		int index = 0;
+	};
+
+	std::string trimmed(const std::string& text)
+	{
+		const auto first = text.find_first_not_of(" \t\r\n");
+		if (first == std::string::npos)
+		{
+			return {};
+		}
+		const auto last = text.find_last_not_of(" \t\r\n");
+		return text.substr(first, last - first + 1);
+	}
+
+	bool parseStep(const std::string& text, PathStep& step)
+	{
+		const std::string body = trimmed(text);
+		if (body.empty())
+		{
+			return false;
+		}
+
+		const auto open = body.find('[');
+		if (open == std::string::npos)
+		{
+			step.name = body;
+			return true;
+		}
+		const auto close = body.find(']', open);
+		if (close == std::string::npos)
+		{
+			return false;
+		}
+
+		step.name = trimmed(body.substr(0, open));
+		const std::string inner = trimmed(body.substr(open + 1, close - open - 1));
+		step.indexed = true;
+		if (inner == "*")
+		{
+			step.wildcard = true;
+			return !step.name.empty();
+		}
+		step.index = std::atoi(inner.c_str());
+		return !step.name.empty();
+	}
+
+	// Walks `steps` from `parent`, writing `value` at the end. A wildcard step
+	// repeats until the array runs out, which is also what bounds it.
+	int applyPath(void* context, void* parent, const std::vector<PathStep>& steps,
+		std::size_t position, int value)
+	{
+		if (position >= steps.size())
+		{
+			return 0;
+		}
+
+		const PathStep& step = steps[position];
+		const bool last = position + 1 == steps.size();
+		int writes = 0;
+
+		const auto visit = [&](Cursor& cursor) -> void
+		{
+			if (last)
+			{
+				DDL_WriteUInt(cursor.get(), context, value);
+				++writes;
+			}
+			else
+			{
+				writes += applyPath(context, cursor.get(), steps, position + 1, value);
+			}
+		};
+
+		if (!step.indexed)
+		{
+			Cursor cursor;
+			if (walkMember(parent, cursor, step.name.c_str()))
+			{
+				visit(cursor);
+			}
+			return writes;
+		}
+
+		if (!step.wildcard)
+		{
+			Cursor cursor;
+			if (walkElement(parent, cursor, step.name.c_str(), step.index))
+			{
+				visit(cursor);
+			}
+			return writes;
+		}
+
+		// Wildcard: stop at the first index the tree refuses, capped so a
+		// mis-typed path cannot spin.
+		constexpr int kWildcardCap = 4096;
+		for (int index = 0; index < kWildcardCap; ++index)
+		{
+			Cursor cursor;
+			if (!walkElement(parent, cursor, step.name.c_str(), index))
+			{
+				break;
+			}
+			visit(cursor);
+		}
+		return writes;
+	}
+
+	// Applies the user's `path=value` list. Returns how many leaves were
+	// written, and names the first entry that did not parse.
+	int applyCustom(void* context, void* root, const std::string& spec,
+		std::string& firstBadEntry)
+	{
+		int writes = 0;
+		std::size_t start = 0;
+		while (start <= spec.size())
+		{
+			const auto end = spec.find_first_of(";,", start);
+			const std::string entry = trimmed(
+				spec.substr(start, end == std::string::npos ? std::string::npos : end - start));
+			start = (end == std::string::npos) ? spec.size() + 1 : end + 1;
+			if (entry.empty())
+			{
+				continue;
+			}
+
+			const auto equals = entry.find('=');
+			if (equals == std::string::npos)
+			{
+				if (firstBadEntry.empty())
+				{
+					firstBadEntry = entry;
+				}
+				continue;
+			}
+
+			const std::string pathText = entry.substr(0, equals);
+			const int value = std::atoi(trimmed(entry.substr(equals + 1)).c_str());
+
+			std::vector<PathStep> steps;
+			bool ok = true;
+			std::size_t from = 0;
+			while (from <= pathText.size())
+			{
+				const auto slash = pathText.find('/', from);
+				const std::string piece = pathText.substr(
+					from, slash == std::string::npos ? std::string::npos : slash - from);
+				from = (slash == std::string::npos) ? pathText.size() + 1 : slash + 1;
+				if (trimmed(piece).empty())
+				{
+					continue;
+				}
+				PathStep step;
+				if (!parseStep(piece, step))
+				{
+					ok = false;
+					break;
+				}
+				steps.push_back(std::move(step));
+			}
+
+			if (!ok || steps.empty())
+			{
+				if (firstBadEntry.empty())
+				{
+					firstBadEntry = entry;
+				}
+				continue;
+			}
+			writes += applyPath(context, root, steps, 0, value);
+		}
+		return writes;
+	}
+
+	// Proves the API shape before 256 writes go through it.
+	bool verifyRoundTrip(void* context, Cursor& itemArray)
+	{
+		Cursor leaf;
+		if (!walkIndexedMember(itemArray.get(), leaf, 0, stats_paths::itemPurchased))
+		{
+			setReport("itemstats[0] has no purchased member - nothing written");
+			return false;
+		}
+		DDL_WriteUInt(leaf.get(), context, 1);
+
+		Cursor readBack;
+		if (!walkIndexedMember(itemArray.get(), readBack, 0, stats_paths::itemPurchased))
+		{
+			setReport("could not re-read itemstats[0]/purchased - nothing further written");
+			return false;
+		}
+		if (DDL_ReadUInt(readBack.get(), context) != 1)
+		{
+			setReport("itemstats[0]/purchased did not read back as 1 - stopping before "
+				"writing the rest");
+			return false;
+		}
+		return true;
+	}
+
+	// The frontend may read a different copy of the tree than the one the
+	// writer gets, so both are written: the live context and the "stable" one.
+	void* stableContextFor(int mode)
+	{
+		return LiveStats_Core_GetStableDDLContext(CONTROLLER_INDEX_0, mode);
+	}
+
+	// Picks a session mode the game actually holds a stats context for. The
+	// current mode comes first; at the frontend it can be a placeholder (3 was
+	// observed during start-up), so the real modes are tried after it.
+	int findModeWithContext(void** outContext)
+	{
+		const int current = Com_SessionMode_GetMode();
+		const int candidates[] = { current, 0, 1, 2 };
+		for (const int mode : candidates)
+		{
+			if (mode < 0 || mode > 3)
+			{
+				continue;
+			}
+			if (void* context = LiveStats_Core_GetDDLContext(CONTROLLER_INDEX_0, mode))
+			{
+				*outContext = context;
+				return mode;
+			}
+		}
+		*outContext = nullptr;
+		return current;
+	}
+
+	bool applyUnlocks()
+	{
+		void* context = nullptr;
+		const int mode = findModeWithContext(&context);
+
+		void* root = LiveStats_StatsRootForMode(mode);
+		const char* rootSource = "mode root";
+		if (!root)
+		{
+			root = LiveStats_Core_GetRootDDLState(kStatsFileType);
+			rootSource = "file root";
+		}
+		if (!context || !root)
+		{
+			char message[160]{};
+			snprintf(message, sizeof(message),
+				"waiting for the stats tree (mode %d, context %p, root %p)",
+				mode, context, root);
+			setReport(message);
+			return false;
+		}
+
+		const stats_unlock::Selection chosen = selection();
+		const bool wantItemArray = chosen.items || chosen.levels || chosen.pro;
+
+		void* stable = stableContextFor(mode);
+		if (stable == context)
+		{
+			stable = nullptr;
+		}
+		g_alsoWriteTo = stable;
+
+		Cursor itemArray;
+		if (wantItemArray && !walkMember(root, itemArray, stats_paths::itemStats))
+		{
+			char message[160]{};
+			snprintf(message, sizeof(message),
+				"the stats tree (%s, mode %d) has no %s member - nothing written",
+				rootSource, mode, stats_paths::itemStats);
+			setReport(message);
+			return false;
+		}
+
+		// Only verifiable when items are in play; the check writes
+		// itemstats[0]/purchased and reads it back.
+		if (wantItemArray && !verifyRoundTrip(context, itemArray))
+		{
+			return false;
+		}
+
+		int items = 0;
+		int levels = 0;
+		int pros = 0;
+		for (int index = 0; wantItemArray && index < kItemStatsCount; ++index)
+		{
+			if (chosen.items &&
+				writeItemMember(context, itemArray, index, stats_paths::itemPurchased, 1))
+			{
+				++items;
+			}
+			if (chosen.levels)
+			{
+				const int level = chosen.weaponLevel < 0 ? 0
+					: (chosen.weaponLevel > kItemMaxLevel ? kItemMaxLevel : chosen.weaponLevel);
+				if (writeItemMember(context, itemArray, index, stats_paths::itemLevel, level))
+				{
+					++levels;
+				}
+				// XP scaled to the level, so the two agree.
+				const int xp = level >= kItemMaxLevel
+					? kItemMaxXp : (kItemMaxXp / kItemMaxLevel) * level;
+				writeItemMember(context, itemArray, index, stats_paths::itemXp, xp);
+			}
+
+			// isproversionunlocked is an array inside the element, so the path
+			// is three components: [index] -> name -> [pro].
+			for (int pro = 0; chosen.pro && pro < 3; ++pro)
+			{
+				Cursor leaf;
+				if (stats_ddl::Walk(itemArray.get(), leaf,
+					{ Index(index), Name(stats_paths::itemProUnlocked), Index(pro) }))
+				{
+					writeLeaf(context, leaf, 1);
+					++pros;
+				}
+			}
+		}
+
+		// The unlock bitfields at the root: 32 bytes of flags, plus music.
+		int bits = 0;
+		for (int index = 0; index < 32; ++index)
+		{
+			Cursor leaf;
+			if (chosen.bits && walkElement(root, leaf, stats_paths::unlocks, index))
+			{
+				writeLeaf(context, leaf, 0xFF);
+				++bits;
+			}
+			if (chosen.music && walkElement(root, leaf, stats_paths::musicUnlocks, index))
+			{
+				writeLeaf(context, leaf, 1);
+			}
+		}
+
+		std::string badEntry;
+		const int customWrites = chosen.custom.empty()
+			? 0 : applyCustom(context, root, chosen.custom, badEntry);
+
+		char message[384]{};
+		snprintf(message, sizeof(message),
+			"%s mode %d: %d purchased, %d at level %d, %d pro flags, %d unlock bytes, "
+			"%d custom writes%s%s%s",
+			rootSource, mode, items, levels, chosen.weaponLevel, pros, bits, customWrites,
+			stable ? " (both contexts)" : "",
+			badEntry.empty() ? "" : ". Could not parse: ",
+			badEntry.empty() ? "" : badEntry.c_str());
+		const bool wrote = items > 0 || levels > 0 || pros > 0 || bits > 0 || customWrites > 0;
+
+		// Make it stick: without this the tree is only changed in memory and
+		// the next sync from Demonware puts the old values back.
+		if (wrote && chosen.upload)
+		{
+			LiveStorage_UploadStatsForController(CONTROLLER_INDEX_0);
+			std::string uploaded(message);
+			uploaded += " Uploaded to Demonware.";
+			setReport(uploaded);
+			return wrote;
+		}
+
+		setReport(message);
+		return wrote;
+	}
+}
+
+namespace stats_unlock
+{
+	void SetSelection(const Selection& chosen)
+	{
+		const t7::ExclusiveLock lock(g_selectionLock);
+		g_selection = chosen;
+	}
+
+	void Request()
+	{
+		g_pending.store(true, std::memory_order_release);
+	}
+
+	void DrainPending()
+	{
+		if (!g_pending.load(std::memory_order_acquire))
+		{
+			return;
+		}
+		if (g_doneThisSession.load(std::memory_order_acquire))
+		{
+			g_pending.store(false, std::memory_order_release);
+			return;
+		}
+
+		// This runs from a hook that fires constantly, so attempts are spaced
+		// out and capped.
+		const unsigned long long now = GetTickCount64();
+		if (now < g_nextAttemptTick.load(std::memory_order_acquire))
+		{
+			return;
+		}
+		g_nextAttemptTick.store(now + kRetryIntervalMs, std::memory_order_release);
+
+		if (applyUnlocks())
+		{
+			g_doneThisSession.store(true, std::memory_order_release);
+			g_pending.store(false, std::memory_order_release);
+			return;
+		}
+
+		if (g_attempts.fetch_add(1, std::memory_order_acq_rel) + 1 >= kMaxAttempts)
+		{
+			g_pending.store(false, std::memory_order_release);
+			char message[160]{};
+			snprintf(message, sizeof(message),
+				"gave up after %u attempts - the stats tree never appeared",
+				kMaxAttempts);
+			setReport(message);
+		}
+	}
+
+	std::string LastReport()
+	{
+		return g_report.get();
+	}
+}

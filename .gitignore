@@ -1,5 +1,15 @@
-/.vs
-/T7Patch
-/x64
+# Build output (go build and Visual Studio)
+/build/
+/dist/
+*.dll
+*.syso
+
+# Visual Studio local state
+/.vs/
+*.vcxproj.user
+/x64/
+/T7Patch/
+
+# Local tooling / symbol dumps
 stock-symbols/
 tools/

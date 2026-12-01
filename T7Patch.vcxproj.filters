@@ -9,70 +9,43 @@
       <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
       <Extensions>h;hh;hpp;hxx;h++;hm;inl;inc;ipp;xsd</Extensions>
     </Filter>
-    <Filter Include="Resource Files">
-      <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
-      <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;mfcribbon-ms</Extensions>
+    <Filter Include="Go Build">
+      <UniqueIdentifier>{6C1B2D5E-3F0A-4E5B-9C47-2B8E1D0F7A31}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="third_party">
+      <UniqueIdentifier>{0E7C9A44-5B2D-4C8E-A1F3-9D6B4E2C8A57}</UniqueIdentifier>
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="framework.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="gscu_hashing.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="offsets.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="Arxan.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="CampaignFixes.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="GameBuild.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="LuaSymbols.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="Hooks.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="minhook\include\MinHook.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="Protection.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="structs.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
+    <ClInclude Include="src\Arxan.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\CampaignFixes.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\compat.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\framework.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\GameBuild.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\gscu_hashing.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\Hooks.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\LuaSymbols.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\offsets.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\Protection.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\structs.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="third_party\minhook\include\MinHook.h"><Filter>third_party</Filter></ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="dllmain.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
-    <ClCompile Include="gscu_hashing.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
-    <ClCompile Include="Arxan.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
-    <ClCompile Include="CampaignFixes.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
-    <ClCompile Include="LuaSymbols.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
-    <ClCompile Include="Hooks.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
-    <ClCompile Include="offsets.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
-    <ClCompile Include="Protection.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
+    <ClCompile Include="src\Arxan.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\CampaignFixes.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\dllmain.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\Hooks.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\LuaSymbols.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\Protection.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="third_party\minhook\src\buffer.c"><Filter>third_party</Filter></ClCompile>
+    <ClCompile Include="third_party\minhook\src\hde\hde64.c"><Filter>third_party</Filter></ClCompile>
+    <ClCompile Include="third_party\minhook\src\hook.c"><Filter>third_party</Filter></ClCompile>
+    <ClCompile Include="third_party\minhook\src\trampoline.c"><Filter>third_party</Filter></ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="src\main.go"><Filter>Go Build</Filter></None>
+    <None Include="src\minhook_build.c"><Filter>Go Build</Filter></None>
+    <None Include="build.ps1"><Filter>Go Build</Filter></None>
+    <None Include="go.mod"><Filter>Go Build</Filter></None>
   </ItemGroup>
 </Project>

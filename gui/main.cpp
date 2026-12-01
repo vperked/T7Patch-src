@@ -1,0 +1,3039 @@
+// T7 Patch settings: the window for everything the patch reads out of
+// t7patch.conf, plus the button that puts the patch into the game.
+//
+// The patch itself is T7Patch.dll, which has to be running inside
+// BlackOps3.exe: its DllMain does nothing, so this window loads it and calls
+// zbr_run_gamemode_lui() once the game is ready (see gui/inject.cpp). After
+// that the patch re-reads t7patch.conf whenever its timestamp changes, so a
+// change here lands in a running game within a second.
+//
+// Everything is drawn by hand on a flat dark ground - GDI+ for the
+// anti-aliased shapes, GDI for text, hairlines instead of boxes. The only
+// real child controls are the two text fields.
+
+#include "config.h"
+#include "inject.h"
+#include "theme.h"
+#include "StatNames.h"
+
+#include <shellapi.h>
+#include <windowsx.h>
+#include <winhttp.h>
+
+// Declared only for newer SDK targets; handled when the OS sends it and
+// ignored otherwise.
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+
+#include <cstdio>
+#include <iterator>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace
+{
+	// Keep in step with ZBR_VERSION_FULL in src/framework.h.
+	constexpr const wchar_t* kVersionLabel = L"Version 3.10 · updated by perked";
+
+	// Layout is in logical pixels at 96 DPI; scale() converts to the monitor.
+	constexpr int kWindowWidth = 600;
+	constexpr int kWindowHeight = 620;
+
+	// One left margin and one right edge for every row of content, so the
+	// three tabs line up with each other and with the header and footer.
+	constexpr int kMargin = 32;
+	constexpr int kRight = kWindowWidth - kMargin;
+
+	// The editor list: how many stat rows are drawn at once.
+	constexpr int kStatRows = 8;
+
+	constexpr int kEditName = 1001;
+	constexpr int kEditPassword = 1002;
+	constexpr int kEditSearch = 1003;
+	constexpr int kEditValue = 1004;
+	constexpr UINT WM_INJECT_DONE = WM_APP + 1;
+	constexpr UINT WM_UPDATE_DONE = WM_APP + 2;
+
+	enum class Tab
+	{
+		Setup,
+		Unlocks,
+		Stats,
+	};
+
+	enum WidgetId
+	{
+		IdNone = 0,
+		IdTabSetup,
+		IdTabUnlocks,
+		IdTabStats,
+		IdInject,
+		IdFriends,
+		IdMods,
+		IdAuto,
+		IdUnlock,
+		IdWriteItems,
+		IdWriteLevels,
+		IdWritePro,
+		IdWriteBits,
+		IdWriteMusic,
+		IdWriteCards,
+		IdWriteHistory,
+		IdWriteProfile,
+		IdUpdate,
+		IdHotkey,
+		IdSave,
+		IdClose,
+		IdTree,        // which stats tree the names belong to
+		IdApplyStat,
+		IdStatRow,     // + row offset, see kStatRowBase
+	};
+
+	// Row widgets get consecutive ids from here.
+	constexpr int kStatRowBase = 1000;
+
+	enum class WidgetKind
+	{
+		TabStop,
+		Switch,
+		Hero,
+		Chip,
+		Button,
+	};
+
+	struct Widget
+	{
+		WidgetId id;
+		WidgetKind kind;
+		RECT bounds{};
+		std::wstring label;
+		bool primary = false;
+	};
+
+	struct Hotkey
+	{
+		const wchar_t* name;
+		int virtualKey;
+	};
+
+	constexpr Hotkey kHotkeys[] = {
+		{ L"None", 0 },
+		{ L"F1", 0x70 }, { L"F2", 0x71 }, { L"F3", 0x72 }, { L"F4", 0x73 },
+		{ L"F5", 0x74 }, { L"F6", 0x75 }, { L"F7", 0x76 }, { L"F8", 0x77 },
+		{ L"F9", 0x78 }, { L"F10", 0x79 }, { L"F11", 0x7A }, { L"F12", 0x7B },
+		{ L"Insert", 0x2D }, { L"Delete", 0x2E }, { L"Home", 0x24 },
+		{ L"End", 0x23 }, { L"Page Up", 0x21 }, { L"Page Down", 0x22 },
+	};
+
+	std::wstring hotkeyName(int virtualKey)
+	{
+		for (const Hotkey& hotkey : kHotkeys)
+		{
+			if (hotkey.virtualKey == virtualKey)
+			{
+				return hotkey.name;
+			}
+		}
+		wchar_t buffer[32]{};
+		wsprintfW(buffer, L"0x%02x", virtualKey & 0xFF);
+		return buffer;
+	}
+
+	// One line in the activity box.
+	enum class Result
+	{
+		Info,     // happened, nothing to time or fail
+		Ok,       // an action that worked
+		Failed,   // an action that did not, with the reason in the text
+	};
+
+	struct Activity
+	{
+		std::wstring text;
+		Result result = Result::Info;
+		bool timed = false;
+		unsigned ms = 0;
+		SYSTEMTIME at{};
+	};
+
+	// Wall-clock for one action. QueryPerformanceCounter rather than
+	// GetTickCount: a config write is often under a millisecond.
+	struct Stopwatch
+	{
+		LARGE_INTEGER start{};
+
+		Stopwatch() { QueryPerformanceCounter(&start); }
+
+		unsigned ms() const
+		{
+			LARGE_INTEGER now{}, frequency{};
+			QueryPerformanceCounter(&now);
+			QueryPerformanceFrequency(&frequency);
+			if (frequency.QuadPart <= 0)
+			{
+				return 0;
+			}
+			const long long ticks = now.QuadPart - start.QuadPart;
+			return ticks <= 0 ? 0u : static_cast<unsigned>(
+				(ticks * 1000) / frequency.QuadPart);
+		}
+	};
+
+	// Lines drawn in the box, and how many entries are kept behind it.
+	constexpr int kActivityLines = 5;
+	constexpr std::size_t kActivityMax = 400;
+
+	// Every rectangle the window draws into, so both paint passes and the hit
+	// testing agree. Filled in by layout().
+	struct Layout
+	{
+		RECT title{}, version{}, tabSetup{}, tabUnlocks{}, tabStats{}, headerRule{};
+
+		// Setup
+		RECT stateDot{}, stateLine{}, gateLine{}, configLine{}, setupRule1{};
+		RECT nameLabel{}, nameHint{}, nameField{};
+		RECT passwordLabel{}, passwordHint{}, passwordField{}, setupRule2{};
+		RECT optionLabels[3]{}, optionHints[3]{};
+
+		// Unlocks
+		RECT heroHint{}, unlockRule{}, writeLabel{}, writeHint{};
+		RECT writeRows[7]{};
+
+		// Stats editor
+		RECT statsIntro{}, searchLabel{}, searchField{}, treeChip{}, listRule{};
+		RECT statRows[kStatRows]{};
+		RECT valueRule{}, valueLabel{}, valueField{}, statHint{};
+
+		// Shared footer
+		RECT footerRule{}, hotkeyLabel{}, unsaved{};
+		RECT activityLabel{}, activityBox{}, activityLines[kActivityLines]{};
+	};
+
+	struct Ui
+	{
+		HWND window = nullptr;
+		HWND nameField = nullptr;
+		HWND passwordField = nullptr;
+		HBRUSH fieldBrush = nullptr;
+
+		HFONT fontTitle = nullptr;
+		HFONT fontHero = nullptr;
+		HFONT fontBody = nullptr;
+		HFONT fontTab = nullptr;
+		HFONT fontMicro = nullptr;
+		HFONT fontLabel = nullptr;
+		HFONT fontSub = nullptr;
+
+		int dpi = 96;
+		Tab tab = Tab::Setup;
+		Layout box;
+		std::vector<Widget> widgets;
+		WidgetId hovered = IdNone;
+		WidgetId pressed = IdNone;
+		POINT lastClick{};
+
+		cfg::Config config;
+		std::uint64_t lastModified = 0;
+
+		bool unlockAll = false;
+		bool friendsOnly = true;
+		bool autoInstallMods = false;
+		bool autoInject = false;
+		int hotkey = 0x79;
+
+		// What a stats write should touch.
+		bool writeItems = true;
+		bool writeLevels = true;
+		bool writePro = true;
+		bool writeBits = true;
+		bool writeMusic = true;
+		// Calling cards, driven through unlock_custom (see kCardEntries).
+		bool writeCards = false;
+		// Faked career counters, also through unlock_custom.
+		bool fakeHistory = false;
+
+		std::wstring patchDll;
+		inject::Status patch;
+		bool injecting = false;
+		Stopwatch injectWatch;   // spans startInjection -> WM_INJECT_DONE
+		bool injectWhenGameAppears = false;
+		unsigned long lastTriedPid = 0;
+
+		// Stats editor
+		HWND searchField = nullptr;
+		HWND valueField = nullptr;
+		bool statsAreMp = false;          // which name table is in use
+		int statScroll = 0;               // first visible match
+		int statSelected = -1;            // index into the name table
+		std::vector<int> statMatches;     // indices matching the search
+
+		std::vector<Activity> activity;
+		int activityScroll = 0;   // 0 = pinned to the newest line
+		std::wstring unlockLog;
+		std::wstring unlockLogPath;
+
+		// Update check
+		bool updateAvailable = false;
+		std::wstring updateLatest;
+		std::wstring updateUrl;
+	};
+
+	Ui ui;
+
+	int scale(int value)
+	{
+		return MulDiv(value, ui.dpi, 96);
+	}
+
+	RECT makeRect(int left, int top, int right, int bottom)
+	{
+		return RECT{ scale(left), scale(top), scale(right), scale(bottom) };
+	}
+
+	bool inside(const RECT& bounds, POINT point)
+	{
+		return point.x >= bounds.left && point.x < bounds.right &&
+			point.y >= bounds.top && point.y < bounds.bottom;
+	}
+
+	std::wstring widen(const std::string& text)
+	{
+		if (text.empty())
+		{
+			return {};
+		}
+		const int needed = MultiByteToWideChar(CP_UTF8, 0, text.c_str(),
+			static_cast<int>(text.size()), nullptr, 0);
+		std::wstring out(static_cast<std::size_t>(needed), L'\0');
+		MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+			out.data(), needed);
+		return out;
+	}
+
+	std::string narrow(const std::wstring& text)
+	{
+		if (text.empty())
+		{
+			return {};
+		}
+		const int needed = WideCharToMultiByte(CP_UTF8, 0, text.c_str(),
+			static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+		std::string out(static_cast<std::size_t>(needed), '\0');
+		WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+			out.data(), needed, nullptr, nullptr);
+		return out;
+	}
+
+	std::wstring fieldText(HWND field)
+	{
+		const int length = GetWindowTextLengthW(field);
+		if (length <= 0)
+		{
+			return {};
+		}
+		std::wstring out(static_cast<std::size_t>(length) + 1, L'\0');
+		GetWindowTextW(field, out.data(), length + 1);
+		out.resize(static_cast<std::size_t>(length));
+		return out;
+	}
+
+	// ---------------------------------------------------------------------
+	// Fonts and layout
+	// ---------------------------------------------------------------------
+	HFONT createFont(int points, int weight)
+	{
+		LOGFONTW desc{};
+		desc.lfHeight = -MulDiv(points, ui.dpi, 72);
+		desc.lfWeight = weight;
+		desc.lfQuality = CLEARTYPE_QUALITY;
+		desc.lfCharSet = DEFAULT_CHARSET;
+		lstrcpynW(desc.lfFaceName, L"Segoe UI", LF_FACESIZE);
+		return CreateFontIndirectW(&desc);
+	}
+
+	void createFonts()
+	{
+		ui.fontTitle = createFont(12, FW_SEMIBOLD);
+		ui.fontHero = createFont(13, FW_SEMIBOLD);
+		ui.fontBody = createFont(10, FW_NORMAL);
+		ui.fontTab = createFont(9, FW_SEMIBOLD);
+		ui.fontLabel = createFont(9, FW_SEMIBOLD);
+		ui.fontMicro = createFont(7, FW_SEMIBOLD);
+		ui.fontSub = createFont(8, FW_NORMAL);
+	}
+
+	void destroyFonts()
+	{
+		for (HFONT* font : { &ui.fontTitle, &ui.fontHero, &ui.fontBody,
+			&ui.fontTab, &ui.fontLabel, &ui.fontMicro, &ui.fontSub })
+		{
+			if (*font)
+			{
+				DeleteObject(*font);
+				*font = nullptr;
+			}
+		}
+	}
+
+	std::wstring patchStateText()
+	{
+		switch (ui.patch.state)
+		{
+		case inject::State::PatchLoaded:
+			return L"The patch is running in your game";
+		case inject::State::PatchNotLoaded:
+			return L"Black Ops III is running without the patch";
+		case inject::State::GameNotRunning:
+		default:
+			return L"Black Ops III is not running";
+		}
+	}
+
+	// The second line under the state: what the tool is waiting for, in words
+	// a player can act on. The patch can only start once the game is far
+	// enough along, so each condition gets its own plain sentence.
+	std::wstring patchStateDetail()
+	{
+		if (ui.patch.state == inject::State::PatchLoaded)
+		{
+			return L"Everything here takes effect within a second.";
+		}
+		if (ui.patch.state == inject::State::GameNotRunning)
+		{
+			return L"Start the game and the patch goes in on its own.";
+		}
+
+		const inject::Gate& gate = ui.patch.gate;
+		if (!gate.buildSupported)
+		{
+			return L"This version of the game is not one the patch knows.";
+		}
+		if (!gate.oldEnough)
+		{
+			return L"The game is still starting up…";
+		}
+		if (!gate.hasWindow)
+		{
+			return L"Waiting for the game window…";
+		}
+		if (!gate.lobbyReady)
+		{
+			return L"Waiting for the game to go online…";
+		}
+		if (!gate.uiRunning)
+		{
+			return L"Waiting for the main menu…";
+		}
+		return L"Ready — the patch can go in now.";
+	}
+
+	std::wstring injectButtonLabel()
+	{
+		if (ui.injecting)
+		{
+			return L"Starting…";
+		}
+		switch (ui.patch.state)
+		{
+		case inject::State::PatchLoaded:
+			return L"Patch active";
+		case inject::State::PatchNotLoaded:
+			return L"Turn on patch";
+		case inject::State::GameNotRunning:
+		default:
+			return ui.injectWhenGameAppears ? L"Waiting for game…" : L"Start game";
+		}
+	}
+
+	const char* const* statNames()
+	{
+		return ui.statsAreMp ? kMpStatNames : kZmStatNames;
+	}
+
+	int statNameCount()
+	{
+		return ui.statsAreMp
+			? static_cast<int>(std::size(kMpStatNames))
+			: static_cast<int>(std::size(kZmStatNames));
+	}
+
+	std::string lowered(const std::string& text)
+	{
+		std::string out = text;
+		for (char& c : out)
+		{
+			c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+		}
+		return out;
+	}
+
+	// Recomputes which stats match the search box.
+	void refilterStats()
+	{
+		const std::string needle = lowered(narrow(fieldText(ui.searchField)));
+		ui.statMatches.clear();
+		const char* const* names = statNames();
+		const int count = statNameCount();
+		for (int i = 0; i < count; ++i)
+		{
+			if (needle.empty() || lowered(names[i]).find(needle) != std::string::npos)
+			{
+				ui.statMatches.push_back(i);
+			}
+		}
+		if (ui.statScroll > static_cast<int>(ui.statMatches.size()) - 1)
+		{
+			ui.statScroll = 0;
+		}
+		if (ui.statScroll < 0)
+		{
+			ui.statScroll = 0;
+		}
+	}
+
+	void layout()
+	{
+		Layout& box = ui.box;
+
+		// Header: wordmark, version, three tabs, one hairline.
+		box.title = makeRect(kMargin, 16, 320, 42);
+		box.version = makeRect(300, 20, kRight, 40);
+		box.tabSetup = makeRect(kMargin, 50, kMargin + 50, 78);
+		box.tabUnlocks = makeRect(kMargin + 74, 50, kMargin + 140, 78);
+		box.tabStats = makeRect(kMargin + 164, 50, kMargin + 212, 78);
+		box.headerRule = makeRect(0, 78, kWindowWidth, 79);
+
+		// Setup: where the patch stands, then the two fields, then options.
+		box.stateDot = makeRect(kMargin, 105, kMargin + 8, 113);
+		box.stateLine = makeRect(kMargin + 18, 95, 384, 117);
+		box.gateLine = makeRect(kMargin + 18, 117, 384, 135);
+		box.configLine = makeRect(kMargin + 18, 137, kRight, 153);
+		box.setupRule1 = makeRect(kMargin, 162, kRight, 163);
+		box.nameLabel = makeRect(kMargin, 172, 300, 190);
+		box.nameHint = makeRect(300, 172, kRight, 190);
+		box.nameField = makeRect(kMargin, 194, kRight, 228);
+		box.passwordLabel = makeRect(kMargin, 240, 300, 258);
+		box.passwordHint = makeRect(300, 240, kRight, 258);
+		box.passwordField = makeRect(kMargin, 262, kRight, 296);
+		box.setupRule2 = makeRect(kMargin, 314, kRight, 315);
+
+		// Each option is a label with its own one-line explanation.
+		const int optionTops[3] = { 324, 366, 408 };
+		for (int i = 0; i < 3; ++i)
+		{
+			box.optionLabels[i] = makeRect(kMargin, optionTops[i], 496, optionTops[i] + 20);
+			box.optionHints[i] = makeRect(kMargin, optionTops[i] + 20, 496, optionTops[i] + 38);
+		}
+
+		// Unlocks: the hero, then the list of what a profile write includes.
+		box.heroHint = makeRect(kMargin, 155, kRight, 173);
+		box.unlockRule = makeRect(kMargin, 181, kRight, 182);
+		box.writeLabel = makeRect(kMargin, 187, 400, 205);
+		box.writeHint = makeRect(kMargin, 205, kRight, 223);
+		const int writeTops[7] = { 229, 255, 281, 307, 333, 359, 385 };
+		for (int i = 0; i < 7; ++i)
+		{
+			box.writeRows[i] = makeRect(kMargin, writeTops[i], 496, writeTops[i] + 20);
+		}
+
+		// Stats editor: search, the pair of name tables, the list, one value.
+		box.statsIntro = makeRect(kMargin, 90, kRight, 108);
+		box.searchLabel = makeRect(kMargin, 112, kRight, 130);
+		box.searchField = makeRect(kMargin, 134, 388, 166);
+		box.treeChip = makeRect(400, 134, kRight, 166);
+		box.listRule = makeRect(kMargin, 178, kRight, 179);
+		for (int i = 0; i < kStatRows; ++i)
+		{
+			const int top = 186 + i * 26;
+			box.statRows[i] = makeRect(kMargin, top, kRight, top + 24);
+		}
+		box.valueRule = makeRect(kMargin, 402, kRight, 403);
+		box.valueLabel = makeRect(kMargin, 408, 78, 440);
+		box.valueField = makeRect(82, 408, 222, 440);
+		box.statHint = makeRect(344, 408, kRight, 440);
+
+		// Footer: the in-game key, the save pair, one line of status.
+		box.footerRule = makeRect(0, 452, kWindowWidth, 453);
+		box.hotkeyLabel = makeRect(kMargin, 462, 150, 486);
+		box.unsaved = makeRect(250, 462, 392, 486);
+
+		// The activity box: same on every tab.
+		box.activityLabel = makeRect(kMargin, 494, kRight, 510);
+		box.activityBox = makeRect(kMargin, 514, kRight, 606);
+		for (int i = 0; i < kActivityLines; ++i)
+		{
+			const int top = 522 + i * 15;
+			box.activityLines[i] = makeRect(kMargin, top, kRight, top + 15);
+		}
+
+		ui.widgets.clear();
+		ui.widgets.push_back({ IdTabSetup, WidgetKind::TabStop, box.tabSetup, L"Setup" });
+		ui.widgets.push_back({ IdTabUnlocks, WidgetKind::TabStop, box.tabUnlocks, L"Unlocks" });
+		ui.widgets.push_back({ IdTabStats, WidgetKind::TabStop, box.tabStats, L"Stats" });
+
+		if (ui.tab == Tab::Setup)
+		{
+			ui.widgets.push_back({ IdInject, WidgetKind::Button,
+				makeRect(396, 96, kRight, 130), injectButtonLabel(), true });
+			const WidgetId options[3] = { IdFriends, IdMods, IdAuto };
+			for (int i = 0; i < 3; ++i)
+			{
+				ui.widgets.push_back({ options[i], WidgetKind::Switch,
+					makeRect(528, optionTops[i], kRight, optionTops[i] + 22) });
+			}
+		}
+		else if (ui.tab == Tab::Unlocks)
+		{
+			ui.widgets.push_back({ IdUnlock, WidgetKind::Hero,
+				makeRect(kMargin, 92, kRight, 150) });
+			const WidgetId rows[7] = { IdWriteItems, IdWriteLevels, IdWritePro,
+				IdWriteBits, IdWriteMusic, IdWriteCards, IdWriteHistory };
+			for (int i = 0; i < 7; ++i)
+			{
+				ui.widgets.push_back({ rows[i], WidgetKind::Switch,
+					makeRect(528, writeTops[i] - 1, kRight, writeTops[i] + 21) });
+			}
+			ui.widgets.push_back({ IdWriteProfile, WidgetKind::Button,
+				makeRect(392, 414, kRight, 446), L"Save to my profile" });
+		}
+		else
+		{
+			ui.widgets.push_back({ IdTree, WidgetKind::Chip, box.treeChip });
+			for (int i = 0; i < kStatRows; ++i)
+			{
+				ui.widgets.push_back({ static_cast<WidgetId>(kStatRowBase + i),
+					WidgetKind::Button, box.statRows[i] });
+			}
+			ui.widgets.push_back({ IdApplyStat, WidgetKind::Button,
+				makeRect(230, 408, 338, 440), L"Apply", true });
+		}
+
+		if (ui.updateAvailable)
+		{
+			ui.widgets.push_back({ IdUpdate, WidgetKind::TabStop, box.version });
+		}
+		ui.widgets.push_back({ IdHotkey, WidgetKind::Chip, makeRect(158, 460, 240, 488) });
+		ui.widgets.push_back({ IdSave, WidgetKind::Button, makeRect(398, 458, 482, 490),
+			L"Save", true });
+		ui.widgets.push_back({ IdClose, WidgetKind::Button, makeRect(490, 458, kRight, 490),
+			L"Close" });
+
+		if (ui.searchField)
+		{
+			const bool stats = ui.tab == Tab::Stats;
+			ShowWindow(ui.searchField, stats ? SW_SHOW : SW_HIDE);
+			ShowWindow(ui.valueField, stats ? SW_SHOW : SW_HIDE);
+			const int pad = scale(12);
+			MoveWindow(ui.searchField, box.searchField.left + pad,
+				box.searchField.top + scale(7),
+				(box.searchField.right - box.searchField.left) - pad * 2,
+				(box.searchField.bottom - box.searchField.top) - scale(14), TRUE);
+			MoveWindow(ui.valueField, box.valueField.left + pad,
+				box.valueField.top + scale(7),
+				(box.valueField.right - box.valueField.left) - pad * 2,
+				(box.valueField.bottom - box.valueField.top) - scale(14), TRUE);
+			SendMessageW(ui.searchField, WM_SETFONT,
+				reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
+			SendMessageW(ui.valueField, WM_SETFONT,
+				reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
+		}
+
+		if (ui.nameField)
+		{
+			const bool setup = ui.tab == Tab::Setup;
+			ShowWindow(ui.nameField, setup ? SW_SHOW : SW_HIDE);
+			ShowWindow(ui.passwordField, setup ? SW_SHOW : SW_HIDE);
+
+			const int pad = scale(12);
+			MoveWindow(ui.nameField, box.nameField.left + pad, box.nameField.top + scale(7),
+				(box.nameField.right - box.nameField.left) - pad * 2,
+				(box.nameField.bottom - box.nameField.top) - scale(14), TRUE);
+			MoveWindow(ui.passwordField, box.passwordField.left + pad,
+				box.passwordField.top + scale(7),
+				(box.passwordField.right - box.passwordField.left) - pad * 2,
+				(box.passwordField.bottom - box.passwordField.top) - scale(14), TRUE);
+			SendMessageW(ui.nameField, WM_SETFONT, reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
+			SendMessageW(ui.passwordField, WM_SETFONT, reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
+		}
+	}
+
+	void refreshInjectLabel()
+	{
+		for (Widget& widget : ui.widgets)
+		{
+			if (widget.id == IdInject)
+			{
+				widget.label = injectButtonLabel();
+			}
+		}
+	}
+
+	bool* switchValue(WidgetId id)
+	{
+		switch (id)
+		{
+		case IdFriends:		return &ui.friendsOnly;
+		case IdMods:		return &ui.autoInstallMods;
+		case IdAuto:		return &ui.autoInject;
+		case IdWriteItems:	return &ui.writeItems;
+		case IdWriteLevels:	return &ui.writeLevels;
+		case IdWritePro:	return &ui.writePro;
+		case IdWriteBits:	return &ui.writeBits;
+		case IdWriteMusic:	return &ui.writeMusic;
+		case IdWriteCards:	return &ui.writeCards;
+		case IdWriteHistory:	return &ui.fakeHistory;
+		default:			return nullptr;
+		}
+	}
+
+	const Widget* widgetAt(POINT point)
+	{
+		for (const Widget& widget : ui.widgets)
+		{
+			if (inside(widget.bounds, point))
+			{
+				return &widget;
+			}
+		}
+		return nullptr;
+	}
+
+	// ---------------------------------------------------------------------
+	// Config
+	// ---------------------------------------------------------------------
+	// ---------------------------------------------------------------------
+	// The activity box
+	//
+	// Every action the window performs lands here: what it was, whether it
+	// worked, how long it took, and the reason when it did not. One line per
+	// entry, newest at the bottom, scrollable with the wheel. The box is on
+	// every tab, so a result is never hidden behind the tab you are not on.
+	// ---------------------------------------------------------------------
+	void append(const std::wstring& text, Result result, bool timed, unsigned ms)
+	{
+		Activity entry;
+		entry.text = text;
+		entry.result = result;
+		entry.timed = timed;
+		entry.ms = ms;
+		GetLocalTime(&entry.at);
+
+		ui.activity.push_back(std::move(entry));
+		if (ui.activity.size() > kActivityMax)
+		{
+			ui.activity.erase(ui.activity.begin());
+		}
+		ui.activityScroll = 0;   // a new line pulls the view back to newest
+		if (ui.window)
+		{
+			InvalidateRect(ui.window, nullptr, FALSE);
+		}
+	}
+
+	// Something happened, with nothing to time and nothing to fail.
+	void setStatus(const std::wstring& text)
+	{
+		append(text, Result::Info, false, 0);
+	}
+
+	// An action that failed, and why.
+	void noteFail(const std::wstring& text)
+	{
+		append(text, Result::Failed, false, 0);
+	}
+
+	void noteFail(const std::wstring& text, const Stopwatch& watch)
+	{
+		append(text, Result::Failed, true, watch.ms());
+	}
+
+	// An action that worked, and how long it took.
+	void noteOk(const std::wstring& text, const Stopwatch& watch)
+	{
+		append(text, Result::Ok, true, watch.ms());
+	}
+
+	// ---------------------------------------------------------------------
+	// Update check
+	//
+	// Asks GitHub for the newest published release of the patch and compares
+	// its tag with the version this build reports. Read-only: nothing is
+	// downloaded and no file is touched. It runs on a worker thread at
+	// startup so a slow or missing network never holds the window up, and
+	// the result goes into the activity box either way.
+	// ---------------------------------------------------------------------
+	constexpr const wchar_t* kUpdateHost = L"api.github.com";
+	constexpr const wchar_t* kUpdatePath =
+		L"/repos/vperked/T7Patch-src/releases/latest";
+	constexpr const wchar_t* kReleasesPage =
+		L"https://github.com/vperked/T7Patch-src/releases/latest";
+
+	struct Version
+	{
+		int major = 0;
+		int minor = 0;
+
+		bool valid() const { return major > 0 || minor > 0; }
+		bool newerThan(const Version& other) const
+		{
+			return major != other.major ? major > other.major : minor > other.minor;
+		}
+	};
+
+	// First "<digits>.<digits>" in the text, so it reads both "Version 3.10"
+	// and a "v3.11" release tag.
+	Version parseVersion(const std::wstring& text)
+	{
+		for (std::size_t i = 0; i < text.size(); ++i)
+		{
+			if (!iswdigit(text[i]))
+			{
+				continue;
+			}
+			std::size_t cut = i;
+			int major = 0;
+			while (cut < text.size() && iswdigit(text[cut]))
+			{
+				major = major * 10 + (text[cut] - L'0');
+				++cut;
+			}
+			if (cut >= text.size() || text[cut] != L'.')
+			{
+				i = cut;
+				continue;
+			}
+			++cut;
+			if (cut >= text.size() || !iswdigit(text[cut]))
+			{
+				i = cut;
+				continue;
+			}
+			int minor = 0;
+			while (cut < text.size() && iswdigit(text[cut]))
+			{
+				minor = minor * 10 + (text[cut] - L'0');
+				++cut;
+			}
+			return Version{ major, minor };
+		}
+		return {};
+	}
+
+	// One HTTPS GET. Returns the body, or empty with `status` left at what
+	// the server said (0 when the request never got that far).
+	std::string httpGet(const wchar_t* host, const wchar_t* path, unsigned& status)
+	{
+		std::string body;
+		status = 0;
+
+		// A generic agent: GitHub rejects requests without one, and nothing
+		// about the person using this belongs in it.
+		const HINTERNET session = WinHttpOpen(L"T7Patch-Updater",
+			WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+			WINHTTP_NO_PROXY_BYPASS, 0);
+		if (!session)
+		{
+			return body;
+		}
+		WinHttpSetTimeouts(session, 4000, 4000, 6000, 6000);
+
+		const HINTERNET connection = WinHttpConnect(session, host,
+			INTERNET_DEFAULT_HTTPS_PORT, 0);
+		if (!connection)
+		{
+			WinHttpCloseHandle(session);
+			return body;
+		}
+
+		const HINTERNET request = WinHttpOpenRequest(connection, L"GET", path,
+			nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+			WINHTTP_FLAG_SECURE);
+		if (!request)
+		{
+			WinHttpCloseHandle(connection);
+			WinHttpCloseHandle(session);
+			return body;
+		}
+
+		const wchar_t* headers = L"Accept: application/vnd.github+json\r\n";
+		bool ok = WinHttpSendRequest(request, headers, static_cast<DWORD>(-1),
+			WINHTTP_NO_REQUEST_DATA, 0, 0, 0) != FALSE;
+		if (ok)
+		{
+			ok = WinHttpReceiveResponse(request, nullptr) != FALSE;
+		}
+		if (ok)
+		{
+			DWORD code = 0;
+			DWORD size = sizeof(code);
+			if (WinHttpQueryHeaders(request,
+				WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+				WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX))
+			{
+				status = code;
+			}
+
+			for (;;)
+			{
+				DWORD available = 0;
+				if (!WinHttpQueryDataAvailable(request, &available) || available == 0)
+				{
+					break;
+				}
+				if (body.size() + available > 512 * 1024)
+				{
+					break;   // a release blob should never be this big
+				}
+				std::string chunk(available, '\0');
+				DWORD read = 0;
+				if (!WinHttpReadData(request, chunk.data(), available, &read) || read == 0)
+				{
+					break;
+				}
+				chunk.resize(read);
+				body += chunk;
+			}
+		}
+
+		WinHttpCloseHandle(request);
+		WinHttpCloseHandle(connection);
+		WinHttpCloseHandle(session);
+		return body;
+	}
+
+	// Pulls one "key":"value" out of a JSON object. Enough for two string
+	// fields; a parser would be a library this build does not have.
+	std::string jsonField(const std::string& json, const char* key)
+	{
+		const std::string needle = std::string("\"") + key + "\"";
+		std::size_t at = json.find(needle);
+		if (at == std::string::npos)
+		{
+			return {};
+		}
+		at = json.find(':', at + needle.size());
+		if (at == std::string::npos)
+		{
+			return {};
+		}
+		++at;
+		while (at < json.size() && (json[at] == ' ' || json[at] == '\t'))
+		{
+			++at;
+		}
+		if (at >= json.size() || json[at] != '"')
+		{
+			return {};
+		}
+		++at;
+		std::string value;
+		while (at < json.size() && json[at] != '"')
+		{
+			if (json[at] == '\\' && at + 1 < json.size())
+			{
+				++at;   // keep it simple: take the escaped char as-is
+			}
+			value += json[at];
+			++at;
+		}
+		return value;
+	}
+
+	struct UpdateResult
+	{
+		bool reached = false;      // the server answered at all
+		unsigned status = 0;
+		bool available = false;
+		std::wstring latest;       // the release tag
+		std::wstring url;
+		unsigned ms = 0;
+	};
+
+	DWORD WINAPI updateThread(LPVOID)
+	{
+		const Stopwatch watch;
+		auto* result = new UpdateResult();
+
+		unsigned status = 0;
+		const std::string body = httpGet(kUpdateHost, kUpdatePath, status);
+		result->status = status;
+		result->reached = status != 0;
+		result->ms = watch.ms();
+
+		if (status == 200)
+		{
+			const std::wstring tag = widen(jsonField(body, "tag_name"));
+			const std::string page = jsonField(body, "html_url");
+			result->latest = tag;
+			result->url = page.empty() ? kReleasesPage : widen(page);
+
+			const Version latest = parseVersion(tag);
+			const Version mine = parseVersion(kVersionLabel);
+			result->available = latest.valid() && mine.valid() && latest.newerThan(mine);
+		}
+
+		PostMessageW(ui.window, WM_UPDATE_DONE, 0,
+			reinterpret_cast<LPARAM>(result));
+		return 0;
+	}
+
+	void startUpdateCheck()
+	{
+		if (const HANDLE thread = CreateThread(nullptr, 0, updateThread, nullptr, 0, nullptr))
+		{
+			CloseHandle(thread);
+		}
+	}
+
+	void openReleasePage()
+	{
+		const std::wstring url = ui.updateUrl.empty() ? kReleasesPage : ui.updateUrl;
+		ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+		setStatus(L"Opened the download page in your browser.");
+	}
+
+	std::wstring describeTarget()
+	{
+		switch (ui.patch.state)
+		{
+		case inject::State::PatchLoaded:
+			return L"The patch is running — this takes effect right away.";
+		case inject::State::PatchNotLoaded:
+			return L"The game is running without the patch — turn it on in Setup.";
+		case inject::State::GameNotRunning:
+		default:
+			return L"Saved for the next time you start the game.";
+		}
+	}
+
+	// ---------------------------------------------------------------------
+	// Calling cards
+	//
+	// The patch has no unlock_cards key: items, levels, pro, bits and music
+	// are the only categories StatsUnlock knows. Calling cards live in
+	// emblemstats/icons[1024] and emblemstats/backgrounds[800], each an
+	// emblemicon_s with purchased/markedold/unlocked bits - so the switch
+	// drives them through unlock_custom, which is the "anything the
+	// categories do not cover" list and already reaches them: applyPath()
+	// takes a wildcard on any component, capped well above 1024.
+	//
+	// These four entries belong to the switch. Everything else in
+	// unlock_custom is the user's own (the stats editor appends there too),
+	// so a write removes exactly these and puts them back only when on.
+	// ---------------------------------------------------------------------
+	const char* const kCardEntries[] = {
+		"emblemstats/icons[*]/unlocked=1",
+		"emblemstats/icons[*]/purchased=1",
+		"emblemstats/backgrounds[*]/unlocked=1",
+		"emblemstats/backgrounds[*]/purchased=1",
+	};
+
+	std::string trimmed(const std::string& text)
+	{
+		const auto first = text.find_first_not_of(" \t");
+		if (first == std::string::npos)
+		{
+			return {};
+		}
+		const auto last = text.find_last_not_of(" \t");
+		return text.substr(first, last - first + 1);
+	}
+
+	// unlock_custom is a list of `path=value` entries separated by ';' or ','.
+	std::vector<std::string> splitCustom(const std::string& spec)
+	{
+		std::vector<std::string> out;
+		std::string entry;
+		for (const char c : spec)
+		{
+			if (c == ';' || c == ',')
+			{
+				if (!trimmed(entry).empty())
+				{
+					out.push_back(trimmed(entry));
+				}
+				entry.clear();
+				continue;
+			}
+			entry += c;
+		}
+		if (!trimmed(entry).empty())
+		{
+			out.push_back(trimmed(entry));
+		}
+		return out;
+	}
+
+	bool isCardEntry(const std::string& entry)
+	{
+		for (const char* owned : kCardEntries)
+		{
+			if (entry == owned)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// On only when every entry the switch owns is present.
+	bool customHasCards(const std::string& spec)
+	{
+		const std::vector<std::string> entries = splitCustom(spec);
+		for (const char* owned : kCardEntries)
+		{
+			bool found = false;
+			for (const std::string& entry : entries)
+			{
+				if (entry == owned)
+				{
+					found = true;
+					break;
+				}
+			}
+			if (!found)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	std::string withCards(const std::string& spec, bool on)
+	{
+		std::string out;
+		for (const std::string& entry : splitCustom(spec))
+		{
+			if (isCardEntry(entry))
+			{
+				continue;   // ours: re-added below when the switch is on
+			}
+			if (!out.empty())
+			{
+				out += "; ";
+			}
+			out += entry;
+		}
+		if (on)
+		{
+			for (const char* owned : kCardEntries)
+			{
+				if (!out.empty())
+				{
+					out += "; ";
+				}
+				out += owned;
+			}
+		}
+		return out;
+	}
+
+	// ---------------------------------------------------------------------
+	// Faked career stats
+	//
+	// Unlock All on its own leaves a profile that owns everything and has
+	// played nothing, which reads as fake at a glance. This fills the career
+	// counters instead, with numbers that hang together: deaths follow kills
+	// through a K/D, hits and misses follow a plausible accuracy, wins and
+	// losses and ties add up to the games played, time played follows the
+	// game count. Everything is derived from one roll of games played, so no
+	// two counters can contradict each other.
+	//
+	// Indices are into playerstatslist (gui/StatNames.h). Only plain career
+	// counters are touched: challenge, contract and medal counters are left
+	// alone so nothing is left half-completed. accuracy[0] is skipped too -
+	// its scale is not documented anywhere in the tree, and a wrong one is
+	// more obvious than a missing one.
+	// ---------------------------------------------------------------------
+	enum HistoryStat
+	{
+		StatAssists = 25, StatCaptures = 36, StatCareerScore = 37,
+		StatWinStreak = 63, StatDeaths = 66, StatDefends = 70,
+		StatHeadshots = 133, StatHits = 137, StatKills = 250,
+		StatKillsConfirmed = 268, StatKillsDenied = 269, StatLosses = 291,
+		StatMisses = 587, StatPlants = 636, StatRank = 641,
+		StatRevives = 646, StatScore = 648, StatSuicides = 689,
+		StatTeamKills = 694, StatTies = 697, StatTimeAlive = 698,
+		StatTimeTotal = 704, StatWins = 723,
+	};
+
+	constexpr int kHistoryStats[] = {
+		StatAssists, StatCaptures, StatCareerScore, StatWinStreak, StatDeaths,
+		StatDefends, StatHeadshots, StatHits, StatKills, StatKillsConfirmed,
+		StatKillsDenied, StatLosses, StatMisses, StatPlants, StatRank,
+		StatRevives, StatScore, StatSuicides, StatTeamKills, StatTies,
+		StatTimeAlive, StatTimeTotal, StatWins,
+	};
+
+	constexpr int kMaxStatValue = 2000000000;
+
+	std::string historyPrefix(int index)
+	{
+		char prefix[64]{};
+		snprintf(prefix, sizeof(prefix), "playerstatslist[%d]/statvalue=", index);
+		return prefix;
+	}
+
+	// One roll of games played, everything else derived from it.
+	std::string generateHistory()
+	{
+		LARGE_INTEGER tick{};
+		QueryPerformanceCounter(&tick);
+		std::mt19937 rng(static_cast<unsigned>(tick.QuadPart) ^
+			(GetCurrentProcessId() << 8));
+		const auto pick = [&rng](double low, double high)
+		{
+			return std::uniform_real_distribution<double>(low, high)(rng);
+		};
+		const auto whole = [](double value) -> long
+		{
+			if (!(value > 0.0))
+			{
+				return 0;
+			}
+			return value > kMaxStatValue
+				? kMaxStatValue : static_cast<long>(value);
+		};
+
+		const double games = pick(800.0, 2400.0);
+		const double wins = games * pick(0.46, 0.57);
+		const double ties = games * pick(0.0, 0.01);
+		const double losses = games - wins - ties;
+		const double kills = games * pick(12.0, 22.0);
+		const double deaths = kills / pick(0.85, 1.35);
+		const double assists = kills * pick(0.10, 0.22);
+		const double headshots = kills * pick(0.07, 0.16);
+		const double hits = kills * pick(3.2, 5.0);
+		const double shots = hits / pick(0.17, 0.28);
+		const double misses = shots - hits;
+		const double captures = games * pick(0.15, 0.70);
+		const double defends = games * pick(0.20, 0.90);
+		const double plants = games * pick(0.05, 0.30);
+		const double revives = games * pick(0.0, 0.20);
+		const double timeTotal = games * pick(330.0, 520.0);
+		const double timeAlive = timeTotal * pick(0.45, 0.70);
+		const double score = kills * 100.0 + assists * 50.0 +
+			captures * 200.0 + defends * 100.0;
+
+		struct Written
+		{
+			int index;
+			long value;
+		};
+		const Written values[] = {
+			{ StatKills, whole(kills) },
+			{ StatDeaths, whole(deaths) },
+			{ StatAssists, whole(assists) },
+			{ StatHeadshots, whole(headshots) },
+			{ StatHits, whole(hits) },
+			{ StatMisses, whole(misses) },
+			{ StatWins, whole(wins) },
+			{ StatLosses, whole(losses) },
+			{ StatTies, whole(ties) },
+			{ StatCaptures, whole(captures) },
+			{ StatDefends, whole(defends) },
+			{ StatPlants, whole(plants) },
+			{ StatRevives, whole(revives) },
+			{ StatKillsConfirmed, whole(kills * pick(0.25, 0.50)) },
+			{ StatKillsDenied, whole(kills * pick(0.10, 0.25)) },
+			{ StatSuicides, whole(deaths * pick(0.005, 0.02)) },
+			{ StatTeamKills, whole(deaths * pick(0.002, 0.01)) },
+			{ StatWinStreak, whole(pick(0.0, 7.0)) },
+			{ StatScore, whole(score) },
+			{ StatCareerScore, whole(score * pick(1.0, 1.15)) },
+			{ StatTimeTotal, whole(timeTotal) },
+			{ StatTimeAlive, whole(timeAlive) },
+			{ StatRank, 55 },   // max rank: a long career at level 3 reads false
+		};
+
+		std::string out;
+		for (const Written& written : values)
+		{
+			if (!out.empty())
+			{
+				out += "; ";
+			}
+			char entry[80]{};
+			snprintf(entry, sizeof(entry), "playerstatslist[%d]/statvalue=%ld",
+				written.index, written.value);
+			out += entry;
+		}
+		return out;
+	}
+
+	bool isHistoryEntry(const std::string& entry)
+	{
+		for (const int index : kHistoryStats)
+		{
+			const std::string prefix = historyPrefix(index);
+			if (entry.compare(0, prefix.size(), prefix) == 0)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool customHasHistory(const std::string& spec)
+	{
+		for (const std::string& entry : splitCustom(spec))
+		{
+			if (isHistoryEntry(entry))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	std::string withHistory(const std::string& spec, bool on)
+	{
+		// Already faked: keep the numbers, so repeated saves do not reroll a
+		// career the user has already uploaded.
+		if (on && customHasHistory(spec))
+		{
+			return spec;
+		}
+
+		std::string out;
+		for (const std::string& entry : splitCustom(spec))
+		{
+			if (isHistoryEntry(entry))
+			{
+				continue;
+			}
+			if (!out.empty())
+			{
+				out += "; ";
+			}
+			out += entry;
+		}
+		if (on)
+		{
+			const std::string generated = generateHistory();
+			if (!generated.empty())
+			{
+				if (!out.empty())
+				{
+					out += "; ";
+				}
+				out += generated;
+			}
+		}
+		return out;
+	}
+
+	// Both owned blocks in one call, in a fixed order so the file is stable.
+	std::string withExtras(const std::string& spec, bool cards, bool history)
+	{
+		return withHistory(withCards(spec, cards), history);
+	}
+
+	void adoptConfig()
+	{
+		ui.unlockAll = ui.config.flag("unlockall", false);
+		ui.friendsOnly = ui.config.flag("isfriendsonly", true);
+		ui.autoInstallMods = ui.config.flag("autoinstallmods", false);
+		ui.autoInject = ui.config.flag("autoinject", false);
+		ui.hotkey = ui.config.vkey("unlockallkey", 0x79);
+		ui.writeItems = ui.config.flag("unlock_items", true);
+		ui.writeLevels = ui.config.flag("unlock_levels", true);
+		ui.writePro = ui.config.flag("unlock_pro", true);
+		ui.writeBits = ui.config.flag("unlock_bits", true);
+		ui.writeMusic = ui.config.flag("unlock_music", true);
+		ui.writeCards = customHasCards(ui.config.get("unlock_custom"));
+		ui.fakeHistory = customHasHistory(ui.config.get("unlock_custom"));
+		ui.lastModified = ui.config.modified();
+	}
+
+	// The hero. Writes only its own keys, so it never commits a half-typed
+	// field - that part of the old behaviour is unchanged.
+	//
+	// Switching it on now also asks the patch to write every category into
+	// the profile (maxed weapons, camos, pro versions, unlock bits, music,
+	// calling cards), so the unlocks survive without the patch. The other
+	// half of Unlock All cannot: LiveInventory/LiveEntitlements and the map
+	// licence check are answered live by hooks in src/Hooks.cpp, so DLC,
+	// maps, extra class slots and gobblegum counts only hold while the patch
+	// is running. Nothing is written when switching off - the profile write
+	// has already happened by then and is not reversible.
+	bool writeUnlockToggle()
+	{
+		cfg::Config fresh;
+		if (!fresh.load(ui.config.path()))
+		{
+			return false;
+		}
+		fresh.setFlag("unlockall", ui.unlockAll);
+		if (ui.unlockAll)
+		{
+			ui.writeItems = true;
+			ui.writeLevels = true;
+			ui.writePro = true;
+			ui.writeBits = true;
+			ui.writeMusic = true;
+			ui.writeCards = true;
+			fresh.setFlag("unlock_items", true);
+			fresh.setFlag("unlock_levels", true);
+			fresh.setFlag("unlock_pro", true);
+			fresh.setFlag("unlock_bits", true);
+			fresh.setFlag("unlock_music", true);
+			ui.fakeHistory = true;
+			fresh.set("unlock_custom",
+				withExtras(fresh.get("unlock_custom"), true, true));
+			fresh.setFlag("unlockprofile", true);
+		}
+		if (!fresh.save())
+		{
+			return false;
+		}
+		ui.config = fresh;
+		ui.lastModified = ui.config.modified();
+		return true;
+	}
+
+	bool writeEverything()
+	{
+		cfg::Config fresh;
+		if (!fresh.load(ui.config.path()))
+		{
+			return false;
+		}
+
+		const std::string name = narrow(fieldText(ui.nameField));
+		if (!name.empty())
+		{
+			fresh.set("playername", name);
+		}
+		fresh.set("networkpassword", narrow(fieldText(ui.passwordField)));
+		fresh.setFlag("isfriendsonly", ui.friendsOnly);
+		fresh.setFlag("autoinstallmods", ui.autoInstallMods);
+		fresh.setFlag("autoinject", ui.autoInject);
+		fresh.setFlag("unlockall", ui.unlockAll);
+		fresh.setVkey("unlockallkey", ui.hotkey);
+		fresh.setFlag("unlock_items", ui.writeItems);
+		fresh.setFlag("unlock_levels", ui.writeLevels);
+		fresh.setFlag("unlock_pro", ui.writePro);
+		fresh.setFlag("unlock_bits", ui.writeBits);
+		fresh.setFlag("unlock_music", ui.writeMusic);
+		fresh.set("unlock_custom",
+			withExtras(fresh.get("unlock_custom"), ui.writeCards, ui.fakeHistory));
+		if (!fresh.save())
+		{
+			return false;
+		}
+		ui.config = fresh;
+		ui.lastModified = ui.config.modified();
+		return true;
+	}
+
+	bool hasUnsavedChanges()
+	{
+		if (narrow(fieldText(ui.nameField)) != ui.config.get("playername", "Unknown Soldier"))
+		{
+			return true;
+		}
+		if (narrow(fieldText(ui.passwordField)) != ui.config.get("networkpassword"))
+		{
+			return true;
+		}
+		if (ui.friendsOnly != ui.config.flag("isfriendsonly", true) ||
+			ui.autoInstallMods != ui.config.flag("autoinstallmods", false) ||
+			ui.autoInject != ui.config.flag("autoinject", false) ||
+			ui.writeItems != ui.config.flag("unlock_items", true) ||
+			ui.writeLevels != ui.config.flag("unlock_levels", true) ||
+			ui.writePro != ui.config.flag("unlock_pro", true) ||
+			ui.writeBits != ui.config.flag("unlock_bits", true) ||
+			ui.writeMusic != ui.config.flag("unlock_music", true) ||
+			ui.writeCards != customHasCards(ui.config.get("unlock_custom")) ||
+			ui.fakeHistory != customHasHistory(ui.config.get("unlock_custom")))
+		{
+			return true;
+		}
+		return ui.hotkey != ui.config.vkey("unlockallkey", 0x79);
+	}
+
+	void reloadFromDisk()
+	{
+		const Stopwatch watch;
+		const bool textDirty =
+			narrow(fieldText(ui.nameField)) != ui.config.get("playername", "Unknown Soldier") ||
+			narrow(fieldText(ui.passwordField)) != ui.config.get("networkpassword");
+
+		cfg::Config fresh;
+		if (!fresh.load(ui.config.path()))
+		{
+			return;
+		}
+		ui.config = fresh;
+		adoptConfig();
+		if (!textDirty)
+		{
+			SetWindowTextW(ui.nameField,
+				widen(ui.config.get("playername", "Unknown Soldier")).c_str());
+			SetWindowTextW(ui.passwordField, widen(ui.config.get("networkpassword")).c_str());
+		}
+		noteOk(L"Reloaded — the settings file changed on disk.", watch);
+	}
+
+	// ---------------------------------------------------------------------
+	// Injection
+	// ---------------------------------------------------------------------
+	DWORD WINAPI injectThread(LPVOID)
+	{
+		std::wstring message;
+		const bool ok = inject::run(ui.patchDll, message);
+		PostMessageW(ui.window, WM_INJECT_DONE, ok ? 1 : 0,
+			reinterpret_cast<LPARAM>(new std::wstring(std::move(message))));
+		return 0;
+	}
+
+	void startInjection()
+	{
+		if (ui.injecting)
+		{
+			return;
+		}
+		ui.injecting = true;
+		ui.injectWatch = Stopwatch{};
+		ui.injectWhenGameAppears = false;
+		refreshInjectLabel();
+		setStatus(L"Starting the patch inside the game…");
+
+		const HANDLE thread = CreateThread(nullptr, 0, injectThread, nullptr, 0, nullptr);
+		if (!thread)
+		{
+			ui.injecting = false;
+			refreshInjectLabel();
+			noteFail(L"Could not start the patch — the loader thread would not start.");
+			return;
+		}
+		CloseHandle(thread);
+	}
+
+	bool refreshPatchStatus()
+	{
+		const inject::State previousState = ui.patch.state;
+		const unsigned long previousPid = ui.patch.pid;
+		const bool previousReady = ui.patch.gate.ready();
+		ui.patch = inject::status(ui.patchDll);
+		const bool changed = previousState != ui.patch.state ||
+			previousPid != ui.patch.pid || previousReady != ui.patch.gate.ready();
+		if (changed)
+		{
+			refreshInjectLabel();
+		}
+		return changed;
+	}
+
+	void onInjectClicked()
+	{
+		switch (ui.patch.state)
+		{
+		case inject::State::PatchLoaded:
+			setStatus(L"The patch is already running in the game.");
+			return;
+		case inject::State::PatchNotLoaded:
+			startInjection();
+			return;
+		case inject::State::GameNotRunning:
+		default:
+		{
+			const Stopwatch watch;
+			std::wstring message;
+			const bool asked = inject::launchGame(message);
+			if (asked)
+			{
+				ui.injectWhenGameAppears = true;
+			}
+			refreshInjectLabel();
+			if (asked)
+			{
+				noteOk(message, watch);
+			}
+			else
+			{
+				noteFail(message, watch);
+			}
+			return;
+		}
+		}
+	}
+
+	void onUnlockClicked()
+	{
+		const Stopwatch watch;
+		ui.unlockAll = !ui.unlockAll;
+		if (!writeUnlockToggle())
+		{
+			ui.unlockAll = !ui.unlockAll;
+			noteFail(L"Unlock All failed — could not write " + ui.config.path(), watch);
+			return;
+		}
+		noteOk(ui.unlockAll
+			? L"Unlock All on — maxing everything into your profile. " + describeTarget()
+			: L"Unlock All off. What was already written to your profile stays.",
+			watch);
+	}
+
+	void onSaveClicked()
+	{
+		const Stopwatch watch;
+		if (!writeEverything())
+		{
+			noteFail(L"Save failed — could not write " + ui.config.path(), watch);
+			return;
+		}
+		noteOk(L"Saved. " + describeTarget(), watch);
+	}
+
+	// Asks the patch to write the selected unlocks into the running game.
+	void onWriteProfileClicked()
+	{
+		const Stopwatch watch;
+		if (ui.patch.state != inject::State::PatchLoaded)
+		{
+			noteFail(L"Save to my profile — the patch is not running in the game.");
+			return;
+		}
+
+		cfg::Config fresh;
+		if (!fresh.load(ui.config.path()))
+		{
+			noteFail(L"Could not read " + ui.config.path(), watch);
+			return;
+		}
+		fresh.setFlag("unlock_items", ui.writeItems);
+		fresh.setFlag("unlock_levels", ui.writeLevels);
+		fresh.setFlag("unlock_pro", ui.writePro);
+		fresh.setFlag("unlock_bits", ui.writeBits);
+		fresh.setFlag("unlock_music", ui.writeMusic);
+		fresh.set("unlock_custom",
+			withExtras(fresh.get("unlock_custom"), ui.writeCards, ui.fakeHistory));
+		fresh.setFlag("unlockprofile", true);
+		if (!fresh.save())
+		{
+			noteFail(L"Could not write " + ui.config.path(), watch);
+			return;
+		}
+		ui.config = fresh;
+		ui.lastModified = ui.config.modified();
+		noteOk(L"Queued for your profile — lands at the next menu refresh.", watch);
+	}
+
+	// Appends `playerstatslist[<index>]/statvalue=<value>` to unlock_custom
+	// and asks the patch to apply it. Same engine the unlock write uses, so
+	// the value goes into the live tree and is uploaded with it.
+	void onApplyStatClicked()
+	{
+		const Stopwatch watch;
+		if (ui.statSelected < 0 || ui.statSelected >= statNameCount())
+		{
+			noteFail(L"Apply — pick a stat from the list first.");
+			return;
+		}
+		const std::wstring valueText = fieldText(ui.valueField);
+		if (valueText.empty())
+		{
+			noteFail(L"Apply — type a number to write.");
+			return;
+		}
+		const long value = wcstol(valueText.c_str(), nullptr, 10);
+		if (value < 0)
+		{
+			noteFail(L"Apply — use a whole number, 0 or more.");
+			return;
+		}
+		if (ui.patch.state != inject::State::PatchLoaded)
+		{
+			noteFail(L"Apply — the patch is not running in the game.");
+			return;
+		}
+
+		cfg::Config fresh;
+		if (!fresh.load(ui.config.path()))
+		{
+			noteFail(L"Could not read " + ui.config.path(), watch);
+			return;
+		}
+
+		char entry[160]{};
+		snprintf(entry, sizeof(entry), "playerstatslist[%d]/statvalue=%ld",
+			ui.statSelected, value);
+		std::string custom = fresh.get("unlock_custom");
+		if (!custom.empty())
+		{
+			custom += "; ";
+		}
+		custom += entry;
+		fresh.set("unlock_custom", custom);
+
+		// Only the custom list should run: the category switches stay as they
+		// are, but a stat edit must not drag 256 item writes along with it.
+		fresh.setFlag("unlockprofile", true);
+		if (!fresh.save())
+		{
+			noteFail(L"Could not write " + ui.config.path(), watch);
+			return;
+		}
+		ui.config = fresh;
+		ui.lastModified = ui.config.modified();
+
+		wchar_t message[200]{};
+		_snwprintf(message, 199, L"Set %hs to %ld — it lands the next time the "
+			L"menu refreshes.", statNames()[ui.statSelected], value);
+		noteOk(message, watch);
+	}
+
+	void onHotkeyClicked(const RECT& bounds)
+	{
+		HMENU menu = CreatePopupMenu();
+		if (!menu)
+		{
+			return;
+		}
+		for (std::size_t i = 0; i < std::size(kHotkeys); ++i)
+		{
+			const UINT flags = MF_STRING |
+				(kHotkeys[i].virtualKey == ui.hotkey ? MF_CHECKED : MF_UNCHECKED);
+			AppendMenuW(menu, flags, i + 1, kHotkeys[i].name);
+		}
+
+		POINT at{ bounds.left, bounds.bottom + scale(2) };
+		ClientToScreen(ui.window, &at);
+		const int choice = static_cast<int>(TrackPopupMenu(menu,
+			TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+			at.x, at.y, 0, ui.window, nullptr));
+		DestroyMenu(menu);
+
+		if (choice > 0 && choice <= static_cast<int>(std::size(kHotkeys)))
+		{
+			ui.hotkey = kHotkeys[choice - 1].virtualKey;
+			setStatus(ui.hotkey == 0
+				? L"Unlock All key cleared — press Save to apply."
+				: L"Unlock All key set to " + hotkeyName(ui.hotkey) +
+					L" — press Save to apply.");
+		}
+	}
+
+	void activate(const Widget& widget)
+	{
+		switch (widget.id)
+		{
+		case IdTabSetup:
+		case IdTabUnlocks:
+		case IdTabStats:
+			ui.tab = widget.id == IdTabSetup ? Tab::Setup
+				: (widget.id == IdTabUnlocks ? Tab::Unlocks : Tab::Stats);
+			ui.hovered = IdNone;
+			layout();
+			if (ui.tab == Tab::Stats)
+			{
+				refilterStats();
+			}
+			break;
+		case IdTree:
+		{
+			// Two halves: clicking one picks that list of names.
+			const int middle = (widget.bounds.left + widget.bounds.right) / 2;
+			const bool wantMp = ui.lastClick.x >= middle;
+			if (wantMp != ui.statsAreMp)
+			{
+				ui.statsAreMp = wantMp;
+				ui.statSelected = -1;
+				ui.statScroll = 0;
+				refilterStats();
+				setStatus(ui.statsAreMp
+					? L"Showing multiplayer stats."
+					: L"Showing zombies stats.");
+			}
+			break;
+		}
+		case IdApplyStat:
+			onApplyStatClicked();
+			break;
+		case IdInject:
+			onInjectClicked();
+			break;
+		case IdFriends:
+		case IdMods:
+		case IdAuto:
+		case IdWriteItems:
+		case IdWriteLevels:
+		case IdWritePro:
+		case IdWriteBits:
+		case IdWriteMusic:
+		case IdWriteCards:
+		case IdWriteHistory:
+			if (bool* value = switchValue(widget.id))
+			{
+				*value = !*value;
+			}
+			setStatus(L"Changed — press Save to apply it.");
+			break;
+		case IdUnlock:
+			onUnlockClicked();
+			break;
+		case IdWriteProfile:
+			onWriteProfileClicked();
+			break;
+		case IdUpdate:
+			openReleasePage();
+			break;
+		case IdHotkey:
+			onHotkeyClicked(widget.bounds);
+			break;
+		case IdSave:
+			onSaveClicked();
+			break;
+		case IdClose:
+			DestroyWindow(ui.window);
+			break;
+		default:
+			// Stat rows carry consecutive ids from kStatRowBase.
+			if (widget.id >= kStatRowBase && widget.id < kStatRowBase + kStatRows)
+			{
+				const int row = widget.id - kStatRowBase;
+				const int match = ui.statScroll + row;
+				if (match >= 0 && match < static_cast<int>(ui.statMatches.size()))
+				{
+					ui.statSelected = ui.statMatches[match];
+					setStatus(L"Stat picked — type a number and press Apply.");
+				}
+			}
+			break;
+		}
+		InvalidateRect(ui.window, nullptr, FALSE);
+	}
+
+	// ---------------------------------------------------------------------
+	// Painting
+	// ---------------------------------------------------------------------
+	void drawText(HDC dc, const std::wstring& text, HFONT font, theme::Rgb colour,
+		RECT bounds, UINT format = DT_LEFT | DT_VCENTER | DT_SINGLELINE, int tracking = 0)
+	{
+		SelectObject(dc, font);
+		SetTextColor(dc, colour.ref());
+		SetBkMode(dc, TRANSPARENT);
+		SetTextCharacterExtra(dc, tracking ? scale(tracking) : 0);
+		DrawTextW(dc, text.c_str(), -1, &bounds, format);
+		SetTextCharacterExtra(dc, 0);
+	}
+
+	// Oldest visible entry, honouring the scroll offset.
+	int activityFirstVisible()
+	{
+		const int total = static_cast<int>(ui.activity.size());
+		int first = total - kActivityLines - ui.activityScroll;
+		if (first < 0)
+		{
+			first = 0;
+		}
+		return first;
+	}
+
+	theme::Rgb activityColour(const Activity& entry)
+	{
+		switch (entry.result)
+		{
+		case Result::Ok:		return theme::live;
+		case Result::Failed:	return theme::danger;
+		case Result::Info:
+		default:			return theme::idle;
+		}
+	}
+
+	theme::Rgb patchColour()
+	{
+		switch (ui.patch.state)
+		{
+		case inject::State::PatchLoaded:
+			return theme::live;
+		case inject::State::PatchNotLoaded:
+			return theme::accent;
+		case inject::State::GameNotRunning:
+		default:
+			return theme::idle;
+		}
+	}
+
+	void fillRect(Gdiplus::Graphics& graphics, const RECT& bounds, const Gdiplus::Color& colour)
+	{
+		Gdiplus::SolidBrush brush(colour);
+		graphics.FillRectangle(&brush,
+			static_cast<Gdiplus::REAL>(bounds.left), static_cast<Gdiplus::REAL>(bounds.top),
+			static_cast<Gdiplus::REAL>(bounds.right - bounds.left),
+			static_cast<Gdiplus::REAL>(bounds.bottom - bounds.top));
+	}
+
+	void fillDot(Gdiplus::Graphics& graphics, const RECT& bounds, const Gdiplus::Color& colour)
+	{
+		Gdiplus::SolidBrush brush(colour);
+		graphics.FillEllipse(&brush,
+			static_cast<Gdiplus::REAL>(bounds.left), static_cast<Gdiplus::REAL>(bounds.top),
+			static_cast<Gdiplus::REAL>(bounds.right - bounds.left),
+			static_cast<Gdiplus::REAL>(bounds.bottom - bounds.top));
+	}
+
+	void paintShapes(Gdiplus::Graphics& graphics, const RECT& client)
+	{
+		graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+		Gdiplus::SolidBrush backdrop(theme::background.color());
+		graphics.FillRectangle(&backdrop, 0, 0, client.right, client.bottom);
+
+		// The header and the footer sit on a slightly lifted band, so the
+		// content between them reads as the page.
+		fillRect(graphics, RECT{ 0, 0, client.right, ui.box.headerRule.top },
+			theme::surface.color(150));
+		fillRect(graphics, RECT{ 0, ui.box.footerRule.bottom, client.right, client.bottom },
+			theme::surface.color(150));
+		fillRect(graphics, ui.box.headerRule, theme::line.color());
+		fillRect(graphics, ui.box.footerRule, theme::line.color());
+
+		// Active tab underline, as wide as its label.
+		const RECT& activeTab = ui.tab == Tab::Setup ? ui.box.tabSetup
+			: (ui.tab == Tab::Unlocks ? ui.box.tabUnlocks : ui.box.tabStats);
+		const RECT underline{ activeTab.left, activeTab.bottom - scale(2),
+			activeTab.right - scale(12), activeTab.bottom };
+		fillRect(graphics, underline, theme::accent.color());
+
+		const bool unsaved = hasUnsavedChanges();
+
+		if (ui.tab == Tab::Setup)
+		{
+			fillRect(graphics, ui.box.setupRule1, theme::line.color());
+			fillRect(graphics, ui.box.setupRule2, theme::line.color());
+			fillDot(graphics, ui.box.stateDot, patchColour().color());
+
+			for (const RECT& box : { ui.box.nameField, ui.box.passwordField })
+			{
+				const Gdiplus::RectF bounds = theme::toRectF(box);
+				theme::fillRounded(graphics, bounds, static_cast<float>(scale(8)),
+					theme::field.color());
+				theme::strokeRounded(graphics, bounds, static_cast<float>(scale(8)),
+					theme::line.color());
+			}
+		}
+		else if (ui.tab == Tab::Unlocks)
+		{
+			fillRect(graphics, ui.box.unlockRule, theme::line.color());
+		}
+		else
+		{
+			fillRect(graphics, ui.box.listRule, theme::line.color());
+			fillRect(graphics, ui.box.valueRule, theme::line.color());
+			for (const RECT& box : { ui.box.searchField, ui.box.valueField })
+			{
+				const Gdiplus::RectF bounds = theme::toRectF(box);
+				theme::fillRounded(graphics, bounds, static_cast<float>(scale(8)),
+					theme::field.color());
+				theme::strokeRounded(graphics, bounds, static_cast<float>(scale(8)),
+					theme::line.color());
+			}
+		}
+
+		for (const Widget& widget : ui.widgets)
+		{
+			const Gdiplus::RectF bounds = theme::toRectF(widget.bounds);
+			const bool hot = ui.hovered == widget.id;
+			const bool down = ui.pressed == widget.id && hot;
+
+			switch (widget.kind)
+			{
+			case WidgetKind::Switch:
+			{
+				const bool* value = switchValue(widget.id);
+				const bool on = value && *value;
+				const float radius = bounds.Height / 2.0f;
+				theme::fillRounded(graphics, bounds, radius,
+					on ? (hot ? theme::accentHover : theme::accent).color()
+					   : theme::idle.color(hot ? 255 : 190));
+
+				const float inset = bounds.Height * 0.14f;
+				const float size = bounds.Height - inset * 2.0f;
+				const float x = on ? bounds.GetRight() - size - inset : bounds.X + inset;
+				Gdiplus::SolidBrush knob(on ? theme::accentDark.color() : theme::text.color(235));
+				graphics.FillEllipse(&knob, x, bounds.Y + inset, size, size);
+				break;
+			}
+			case WidgetKind::Hero:
+			{
+				const float radius = static_cast<float>(scale(10));
+				if (ui.unlockAll)
+				{
+					theme::fillRounded(graphics, bounds, radius,
+						(hot ? theme::accentHover : theme::accent).color(down ? 225 : 255));
+				}
+				else
+				{
+					theme::fillRounded(graphics, bounds, radius,
+						theme::field.color(down ? 255 : 235));
+					theme::strokeRounded(graphics, bounds, radius,
+						(hot ? theme::accent : theme::line).color(), 1.5f);
+				}
+
+				const RECT pill{
+					widget.bounds.right - scale(96), widget.bounds.top + scale(18),
+					widget.bounds.right - scale(24), widget.bounds.bottom - scale(18) };
+				const Gdiplus::RectF pillBounds = theme::toRectF(pill);
+				theme::fillRounded(graphics, pillBounds, pillBounds.Height / 2.0f,
+					ui.unlockAll ? theme::accentDark.color(58) : theme::idle.color(110));
+				break;
+			}
+			case WidgetKind::Chip:
+			{
+				const float radius = static_cast<float>(scale(7));
+				theme::fillRounded(graphics, bounds, radius, theme::field.color());
+
+				if (widget.id == IdTree)
+				{
+					// Two halves; the one in use is tinted, so it reads as a
+					// choice rather than a label.
+					const int middle = (widget.bounds.left + widget.bounds.right) / 2;
+					const RECT half = ui.statsAreMp
+						? RECT{ middle, widget.bounds.top,
+							widget.bounds.right, widget.bounds.bottom }
+						: RECT{ widget.bounds.left, widget.bounds.top,
+							middle, widget.bounds.bottom };
+					theme::fillRounded(graphics,
+						theme::toRectF(half, static_cast<float>(scale(3))),
+						radius, theme::accent.color(36));
+
+					Gdiplus::Pen divider(theme::line.color(), 1.0f);
+					graphics.DrawLine(&divider,
+						static_cast<Gdiplus::REAL>(middle),
+						static_cast<Gdiplus::REAL>(widget.bounds.top + scale(7)),
+						static_cast<Gdiplus::REAL>(middle),
+						static_cast<Gdiplus::REAL>(widget.bounds.bottom - scale(7)));
+				}
+
+				theme::strokeRounded(graphics, bounds, radius,
+					(hot ? theme::accent : theme::line).color());
+
+				if (widget.id == IdHotkey)
+				{
+					// A small caret, so the chip reads as a menu.
+					const float x = static_cast<float>(widget.bounds.right - scale(15));
+					const float y = static_cast<float>(
+						(widget.bounds.top + widget.bounds.bottom) / 2 - scale(1));
+					const float arm = static_cast<float>(scale(4));
+					Gdiplus::PointF caret[3] = {
+						Gdiplus::PointF(x - arm, y),
+						Gdiplus::PointF(x + arm, y),
+						Gdiplus::PointF(x, y + arm),
+					};
+					Gdiplus::SolidBrush brush((hot ? theme::text : theme::textMuted).color());
+					graphics.FillPolygon(&brush, caret, 3);
+				}
+				break;
+			}
+			case WidgetKind::Button:
+			{
+				// Stat rows: a selection band rather than a button.
+				if (widget.id >= kStatRowBase && widget.id < kStatRowBase + kStatRows)
+				{
+					const int match = ui.statScroll + (widget.id - kStatRowBase);
+					if (match >= static_cast<int>(ui.statMatches.size()))
+					{
+						break;
+					}
+					const bool chosen = ui.statMatches[match] == ui.statSelected;
+					if (chosen || hot)
+					{
+						theme::fillRounded(graphics, bounds, static_cast<float>(scale(6)),
+							chosen ? theme::accent.color(38) : theme::surface.color());
+					}
+					break;
+				}
+
+				const float radius = static_cast<float>(scale(7));
+				const bool patchLive = widget.id == IdInject &&
+					ui.patch.state == inject::State::PatchLoaded;
+				// Save only lights up when there is something to save.
+				const bool filled = widget.primary && !ui.injecting &&
+					!(widget.id == IdSave && !unsaved);
+				if (patchLive)
+				{
+					theme::fillRounded(graphics, bounds, radius, theme::surface.color());
+					theme::strokeRounded(graphics, bounds, radius, theme::live.color(150));
+				}
+				else if (filled)
+				{
+					theme::fillRounded(graphics, bounds, radius,
+						(hot ? theme::accentHover : theme::accent).color(down ? 220 : 255));
+				}
+				else
+				{
+					theme::fillRounded(graphics, bounds, radius,
+						theme::surface.color(down ? 255 : 210));
+					theme::strokeRounded(graphics, bounds, radius,
+						(hot ? theme::textMuted : theme::line).color());
+				}
+				break;
+			}
+			case WidgetKind::TabStop:
+			default:
+				break;
+			}
+		}
+
+		// The activity box: a sunken panel, so it reads as output rather
+		// than another control.
+		{
+			const Gdiplus::RectF bounds = theme::toRectF(ui.box.activityBox);
+			theme::fillRounded(graphics, bounds, static_cast<float>(scale(8)),
+				theme::field.color());
+			theme::strokeRounded(graphics, bounds, static_cast<float>(scale(8)),
+				theme::line.color());
+
+			// One dot per visible line, coloured by how that action ended.
+			const int total = static_cast<int>(ui.activity.size());
+			const int first = activityFirstVisible();
+			for (int row = 0; row < kActivityLines; ++row)
+			{
+				const int index = first + row;
+				if (index < 0 || index >= total)
+				{
+					continue;
+				}
+				const Activity& entry = ui.activity[static_cast<std::size_t>(index)];
+				const RECT& line = ui.box.activityLines[row];
+				const int middle = (line.top + line.bottom) / 2;
+				const RECT dot{ line.left + scale(12), middle - scale(3),
+					line.left + scale(18), middle + scale(3) };
+				fillDot(graphics, dot, activityColour(entry).color());
+			}
+		}
+
+	}
+
+	void paintText(HDC dc)
+	{
+		const bool unsaved = hasUnsavedChanges();
+
+		drawText(dc, L"T7 PATCH", ui.fontTitle, theme::text, ui.box.title,
+			DT_LEFT | DT_VCENTER | DT_SINGLELINE, 3);
+		if (ui.updateAvailable)
+		{
+			const bool hot = ui.hovered == IdUpdate;
+			drawText(dc, L"Update " + ui.updateLatest + L" available →", ui.fontSub,
+				hot ? theme::accentHover : theme::accent, ui.box.version,
+				DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+		}
+		else
+		{
+			drawText(dc, kVersionLabel, ui.fontSub, theme::textFaint, ui.box.version,
+				DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+		}
+
+		for (const Widget& widget : ui.widgets)
+		{
+			if (widget.kind != WidgetKind::TabStop)
+			{
+				continue;
+			}
+			const bool active =
+				(widget.id == IdTabSetup && ui.tab == Tab::Setup) ||
+				(widget.id == IdTabUnlocks && ui.tab == Tab::Unlocks) ||
+				(widget.id == IdTabStats && ui.tab == Tab::Stats);
+			RECT label = widget.bounds;
+			label.bottom -= scale(8);
+			drawText(dc, widget.label, ui.fontTab,
+				(active || ui.hovered == widget.id) ? theme::text : theme::textMuted,
+				label, DT_LEFT | DT_BOTTOM | DT_SINGLELINE);
+		}
+
+		if (ui.tab == Tab::Setup)
+		{
+			drawText(dc, patchStateText(), ui.fontBody, theme::text, ui.box.stateLine);
+			drawText(dc, patchStateDetail(), ui.fontSub,
+				ui.patch.state == inject::State::PatchLoaded ? theme::live : theme::textMuted,
+				ui.box.gateLine);
+			drawText(dc, L"Settings file: " + ui.config.path(), ui.fontSub, theme::textFaint,
+				ui.box.configLine, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+
+			drawText(dc, L"Player name", ui.fontLabel, theme::text, ui.box.nameLabel);
+			drawText(dc, L"up to 15 characters", ui.fontSub, theme::textFaint,
+				ui.box.nameHint, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+			drawText(dc, L"Lobby password", ui.fontLabel, theme::text, ui.box.passwordLabel);
+			drawText(dc, L"leave empty to let anyone in", ui.fontSub, theme::textFaint,
+				ui.box.passwordHint, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+			const wchar_t* optionLabels[3] = {
+				L"Only friends can join my lobby",
+				L"Install Workshop mods automatically",
+				L"Turn the patch on by itself",
+			};
+			const wchar_t* optionHints[3] = {
+				L"Nobody else can find your game in the list.",
+				L"Mods a lobby needs are fetched before you join.",
+				L"No need to come back here each time you play.",
+			};
+			for (int i = 0; i < 3; ++i)
+			{
+				drawText(dc, optionLabels[i], ui.fontBody, theme::text,
+					ui.box.optionLabels[i]);
+				drawText(dc, optionHints[i], ui.fontSub, theme::textFaint,
+					ui.box.optionHints[i]);
+			}
+		}
+		else if (ui.tab == Tab::Unlocks)
+		{
+			for (const Widget& widget : ui.widgets)
+			{
+				if (widget.kind != WidgetKind::Hero)
+				{
+					continue;
+				}
+				const theme::Rgb ink = ui.unlockAll ? theme::accentDark : theme::text;
+
+				RECT title = widget.bounds;
+				title.left += scale(20);
+				title.right -= scale(104);
+				title.top += scale(11);
+				title.bottom = title.top + scale(22);
+				drawText(dc, L"Unlock All", ui.fontHero, ink, title,
+					DT_LEFT | DT_VCENTER | DT_SINGLELINE, 1);
+
+				RECT subtitle = widget.bounds;
+				subtitle.left += scale(20);
+				subtitle.right -= scale(104);
+				subtitle.top += scale(34);
+				subtitle.bottom = subtitle.top + scale(17);
+				drawText(dc,
+					L"Maxes every weapon, camo and item, and writes it into your profile",
+					ui.fontSub, ui.unlockAll ? theme::accentDark : theme::textMuted, subtitle);
+
+				const RECT pill{
+					widget.bounds.right - scale(96), widget.bounds.top + scale(18),
+					widget.bounds.right - scale(24), widget.bounds.bottom - scale(18) };
+				drawText(dc, ui.unlockAll ? L"ON" : L"OFF", ui.fontMicro,
+					ui.unlockAll ? theme::accentDark : theme::textMuted, pill,
+					DT_CENTER | DT_VCENTER | DT_SINGLELINE, 1);
+			}
+
+			// The setting itself sticks: it lives in t7patch.conf and the patch
+			// re-applies it every launch. What it does not do is change the
+			// profile - it only tells the running game you own everything.
+			std::wstring heroHint =
+				L"DLC and map access only works while the patch is running.";
+			if (ui.hotkey != 0)
+			{
+				heroHint += L" " + hotkeyName(ui.hotkey) + L" toggles it in game.";
+			}
+			drawText(dc, heroHint, ui.fontSub, theme::textFaint, ui.box.heroHint);
+
+			drawText(dc, L"Or write just part of it", ui.fontLabel, theme::text,
+				ui.box.writeLabel);
+			drawText(dc, L"Unlock All does everything below. Pick only what you want "
+				L"instead, then save.", ui.fontSub, theme::textMuted, ui.box.writeHint);
+
+			const wchar_t* rowLabels[7] = {
+				L"Weapons, gear and camos",
+				L"Weapon levels and XP",
+				L"Pro versions of weapons and perks",
+				L"Everything else marked as unlocked",
+				L"Music tracks",
+				L"Calling cards and backgrounds",
+				L"Random career stats (kills, wins, time played)",
+			};
+			for (int i = 0; i < 7; ++i)
+			{
+				drawText(dc, rowLabels[i], ui.fontBody, theme::text, ui.box.writeRows[i]);
+			}
+
+		}
+		else
+		{
+			drawText(dc, L"For advanced users: set one of the game's own counters by hand.",
+				ui.fontSub, theme::textFaint, ui.box.statsIntro);
+			drawText(dc, L"Find a stat", ui.fontLabel, theme::text, ui.box.searchLabel);
+
+			wchar_t count[96]{};
+			_snwprintf(count, 95, L"%d of %d shown",
+				static_cast<int>(ui.statMatches.size()), statNameCount());
+			drawText(dc, count, ui.fontSub, theme::textFaint, ui.box.searchLabel,
+				DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+			for (int i = 0; i < kStatRows; ++i)
+			{
+				const int match = ui.statScroll + i;
+				if (match >= static_cast<int>(ui.statMatches.size()))
+				{
+					break;
+				}
+				const int index = ui.statMatches[match];
+				const bool chosen = index == ui.statSelected;
+
+				RECT name = ui.box.statRows[i];
+				name.left += scale(12);
+				name.right -= scale(60);
+				wchar_t wide[128]{};
+				MultiByteToWideChar(CP_UTF8, 0, statNames()[index], -1, wide, 127);
+				drawText(dc, wide, ui.fontBody, chosen ? theme::accent : theme::text, name,
+					DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+				wchar_t position[32]{};
+				_snwprintf(position, 31, L"#%d", index);
+				RECT slot = ui.box.statRows[i];
+				slot.right -= scale(12);
+				drawText(dc, position, ui.fontSub,
+					chosen ? theme::accent : theme::textFaint, slot,
+					DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+			}
+
+			if (ui.statMatches.empty())
+			{
+				RECT empty = ui.box.statRows[0];
+				empty.left += scale(12);
+				drawText(dc, L"No stats match that search.", ui.fontSub,
+					theme::textFaint, empty);
+			}
+
+			drawText(dc, L"Value", ui.fontLabel, theme::textMuted, ui.box.valueLabel);
+			drawText(dc,
+				ui.statSelected >= 0
+					? L"Apply writes this number into your stats straight away."
+					: L"Pick a stat, type a number, then press Apply.",
+				ui.fontSub, theme::textFaint, ui.box.statHint,
+				DT_LEFT | DT_TOP | DT_WORDBREAK);
+		}
+
+		for (const Widget& widget : ui.widgets)
+		{
+			switch (widget.kind)
+			{
+			case WidgetKind::Chip:
+			{
+				if (widget.id == IdTree)
+				{
+					const int middle = (widget.bounds.left + widget.bounds.right) / 2;
+					RECT left = widget.bounds;
+					left.right = middle;
+					RECT right = widget.bounds;
+					right.left = middle;
+					drawText(dc, L"Zombies", ui.fontSub,
+						ui.statsAreMp ? theme::textMuted : theme::accent, left,
+						DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+					drawText(dc, L"Multiplayer", ui.fontSub,
+						ui.statsAreMp ? theme::accent : theme::textMuted, right,
+						DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+					break;
+				}
+				RECT label = widget.bounds;
+				label.left += scale(12);
+				label.right -= scale(22);
+				drawText(dc, hotkeyName(ui.hotkey), ui.fontBody, theme::text, label);
+				break;
+			}
+			case WidgetKind::Button:
+			{
+				const bool patchLive = widget.id == IdInject &&
+					ui.patch.state == inject::State::PatchLoaded;
+				const bool filled = widget.primary && !ui.injecting &&
+					!(widget.id == IdSave && !unsaved);
+				theme::Rgb colour = theme::text;
+				if (patchLive)
+				{
+					colour = theme::live;
+				}
+				else if (filled)
+				{
+					colour = theme::accentDark;
+				}
+				else if (widget.id == IdSave)
+				{
+					colour = theme::textMuted;
+				}
+				drawText(dc, widget.label, ui.fontBody, colour, widget.bounds,
+					DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+				break;
+			}
+			default:
+				break;
+			}
+		}
+
+		drawText(dc, L"Unlock All key", ui.fontSub, theme::textMuted, ui.box.hotkeyLabel);
+		if (unsaved)
+		{
+			drawText(dc, L"Unsaved changes", ui.fontSub, theme::accent, ui.box.unsaved,
+				DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+		}
+
+		// ---- activity box ----
+		drawText(dc, L"Activity", ui.fontLabel, theme::textMuted, ui.box.activityLabel);
+		{
+			const int total = static_cast<int>(ui.activity.size());
+			if (total > kActivityLines)
+			{
+				wchar_t range[64]{};
+				const int first = activityFirstVisible();
+				_snwprintf(range, 63, L"%d-%d of %d", first + 1,
+					first + kActivityLines, total);
+				drawText(dc, range, ui.fontSub, theme::textFaint, ui.box.activityLabel,
+					DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+			}
+
+			if (total == 0)
+			{
+				RECT empty = ui.box.activityLines[0];
+				empty.left += scale(26);
+				drawText(dc, L"Nothing yet - what the window does shows up here.",
+					ui.fontSub, theme::textFaint, empty);
+			}
+
+			const int first = activityFirstVisible();
+			for (int row = 0; row < kActivityLines; ++row)
+			{
+				const int index = first + row;
+				if (index < 0 || index >= total)
+				{
+					continue;
+				}
+				const Activity& entry = ui.activity[static_cast<std::size_t>(index)];
+				const RECT& line = ui.box.activityLines[row];
+
+				wchar_t clock[32]{};
+				_snwprintf(clock, 31, L"%02d:%02d:%02d", entry.at.wHour,
+					entry.at.wMinute, entry.at.wSecond);
+				RECT when = line;
+				when.left += scale(26);
+				when.right = line.left + scale(78);
+				drawText(dc, clock, ui.fontSub, theme::textFaint, when);
+
+				RECT what = line;
+				what.left += scale(84);
+				what.right -= scale(82);
+				drawText(dc, entry.text, ui.fontSub,
+					entry.result == Result::Failed ? theme::danger : theme::text, what,
+					DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+				if (entry.timed)
+				{
+					wchar_t took[32]{};
+					_snwprintf(took, 31, L"%u ms", entry.ms);
+					RECT duration = line;
+					duration.right -= scale(12);
+					drawText(dc, took, ui.fontSub, theme::textFaint, duration,
+						DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+				}
+			}
+		}
+	}
+
+	void paint(HWND window)
+	{
+		PAINTSTRUCT ps{};
+		const HDC dc = BeginPaint(window, &ps);
+
+		RECT client{};
+		GetClientRect(window, &client);
+
+		const HDC memory = CreateCompatibleDC(dc);
+		const HBITMAP bitmap = CreateCompatibleBitmap(dc, client.right, client.bottom);
+		const HGDIOBJ previous = SelectObject(memory, bitmap);
+		{
+			Gdiplus::Graphics graphics(memory);
+			paintShapes(graphics, client);
+		}
+		paintText(memory);
+		BitBlt(dc, 0, 0, client.right, client.bottom, memory, 0, 0, SRCCOPY);
+
+		SelectObject(memory, previous);
+		DeleteObject(bitmap);
+		DeleteDC(memory);
+		EndPaint(window, &ps);
+	}
+
+	// ---------------------------------------------------------------------
+	// Window
+	// ---------------------------------------------------------------------
+	void enableDarkTitleBar(HWND window)
+	{
+		using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+		if (const HMODULE dwm = LoadLibraryW(L"dwmapi.dll"))
+		{
+			if (const auto set = reinterpret_cast<SetAttribute>(
+				GetProcAddress(dwm, "DwmSetWindowAttribute")))
+			{
+				const BOOL dark = TRUE;
+				set(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+			}
+			FreeLibrary(dwm);
+		}
+	}
+
+	void enableDpiAwareness()
+	{
+		using SetContext = BOOL(WINAPI*)(HANDLE);
+		using SetAwareness = HRESULT(WINAPI*)(int);
+
+		if (const HMODULE user32 = GetModuleHandleW(L"user32.dll"))
+		{
+			if (const auto set = reinterpret_cast<SetContext>(
+				GetProcAddress(user32, "SetProcessDpiAwarenessContext")))
+			{
+				if (set(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4))))
+				{
+					return;
+				}
+			}
+		}
+		if (const HMODULE shcore = LoadLibraryW(L"shcore.dll"))
+		{
+			const auto set = reinterpret_cast<SetAwareness>(
+				GetProcAddress(shcore, "SetProcessDpiAwareness"));
+			if (set)
+			{
+				set(2);
+			}
+			FreeLibrary(shcore);
+			if (set)
+			{
+				return;
+			}
+		}
+		if (const HMODULE user32 = GetModuleHandleW(L"user32.dll"))
+		{
+			using SetAware = BOOL(WINAPI*)();
+			if (const auto set = reinterpret_cast<SetAware>(
+				GetProcAddress(user32, "SetProcessDPIAware")))
+			{
+				set();
+			}
+		}
+	}
+
+	int windowDpi(HWND window)
+	{
+		using GetDpi = UINT(WINAPI*)(HWND);
+		if (const HMODULE user32 = GetModuleHandleW(L"user32.dll"))
+		{
+			if (const auto get = reinterpret_cast<GetDpi>(GetProcAddress(user32, "GetDpiForWindow")))
+			{
+				if (const UINT dpi = get(window); dpi >= 96)
+				{
+					return static_cast<int>(dpi);
+				}
+			}
+		}
+		const HDC dc = GetDC(window);
+		const int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSY) : 96;
+		if (dc)
+		{
+			ReleaseDC(window, dc);
+		}
+		return dpi >= 96 ? dpi : 96;
+	}
+
+	void trackHover(POINT point)
+	{
+		const Widget* widget = widgetAt(point);
+		const WidgetId id = widget ? widget->id : IdNone;
+		if (id != ui.hovered)
+		{
+			ui.hovered = id;
+			InvalidateRect(ui.window, nullptr, FALSE);
+
+			TRACKMOUSEEVENT track{};
+			track.cbSize = sizeof(track);
+			track.dwFlags = TME_LEAVE;
+			track.hwndTrack = ui.window;
+			TrackMouseEvent(&track);
+		}
+	}
+
+	LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+	{
+		switch (message)
+		{
+		case WM_CTLCOLOREDIT:
+		case WM_CTLCOLORSTATIC:
+		{
+			const HDC dc = reinterpret_cast<HDC>(wParam);
+			SetTextColor(dc, theme::text.ref());
+			SetBkColor(dc, theme::field.ref());
+			return reinterpret_cast<LRESULT>(ui.fieldBrush);
+		}
+		case WM_ERASEBKGND:
+			return 1;
+		case WM_PAINT:
+			paint(window);
+			return 0;
+		case WM_MOUSEWHEEL:
+		{
+			// lParam is in screen coordinates for the wheel.
+			POINT at{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+			ScreenToClient(window, &at);
+			const bool overBox = inside(ui.box.activityBox, at);
+			const int step = GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? 1 : -1;
+
+			if (overBox)
+			{
+				const int total = static_cast<int>(ui.activity.size());
+				const int most = total > kActivityLines ? total - kActivityLines : 0;
+				ui.activityScroll += step * 2;
+				if (ui.activityScroll > most)
+				{
+					ui.activityScroll = most;
+				}
+				if (ui.activityScroll < 0)
+				{
+					ui.activityScroll = 0;
+				}
+				InvalidateRect(window, nullptr, FALSE);
+				return 0;
+			}
+
+			if (ui.tab == Tab::Stats)
+			{
+				const int delta = GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -3 : 3;
+				const int last = static_cast<int>(ui.statMatches.size()) - kStatRows;
+				ui.statScroll += delta;
+				if (ui.statScroll > last)
+				{
+					ui.statScroll = last;
+				}
+				if (ui.statScroll < 0)
+				{
+					ui.statScroll = 0;
+				}
+				InvalidateRect(window, nullptr, FALSE);
+			}
+			return 0;
+		}
+		case WM_COMMAND:
+			// Retype the search and the list follows along.
+			if (HIWORD(wParam) == EN_CHANGE && LOWORD(wParam) == kEditSearch)
+			{
+				ui.statScroll = 0;
+				refilterStats();
+				InvalidateRect(window, nullptr, FALSE);
+			}
+			return 0;
+		case WM_MOUSEMOVE:
+			trackHover(POINT{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
+			return 0;
+		case WM_MOUSELEAVE:
+			ui.hovered = IdNone;
+			InvalidateRect(window, nullptr, FALSE);
+			return 0;
+		case WM_SETCURSOR:
+			if (ui.hovered != IdNone)
+			{
+				SetCursor(LoadCursorW(nullptr, IDC_HAND));
+				return TRUE;
+			}
+			break;
+		case WM_LBUTTONDOWN:
+		{
+			const POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+			ui.lastClick = point;
+			if (const Widget* widget = widgetAt(point))
+			{
+				ui.pressed = widget->id;
+				SetCapture(window);
+				InvalidateRect(window, nullptr, FALSE);
+			}
+			SetFocus(window);
+			return 0;
+		}
+		case WM_LBUTTONUP:
+		{
+			const POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+			ui.lastClick = point;
+			const WidgetId pressed = ui.pressed;
+			ui.pressed = IdNone;
+			ReleaseCapture();
+			if (const Widget* widget = widgetAt(point); widget && widget->id == pressed)
+			{
+				const Widget copy = *widget;   // activate() can rebuild the list
+				activate(copy);
+			}
+			else
+			{
+				InvalidateRect(window, nullptr, FALSE);
+			}
+			return 0;
+		}
+		case WM_UPDATE_DONE:
+		{
+			const std::unique_ptr<UpdateResult> found(
+				reinterpret_cast<UpdateResult*>(lParam));
+			if (!found)
+			{
+				return 0;
+			}
+			if (!found->reached)
+			{
+				append(L"Update check failed — could not reach github.com.",
+					Result::Failed, true, found->ms);
+			}
+			else if (found->status == 404)
+			{
+				append(L"Update check — no release published yet.",
+					Result::Info, true, found->ms);
+			}
+			else if (found->status != 200)
+			{
+				wchar_t why[96]{};
+				_snwprintf(why, 95, L"Update check failed — github.com answered %u.",
+					found->status);
+				append(why, Result::Failed, true, found->ms);
+			}
+			else if (found->available)
+			{
+				ui.updateAvailable = true;
+				ui.updateLatest = found->latest;
+				ui.updateUrl = found->url;
+				layout();   // the version label becomes a link
+				append(L"Update available: " + found->latest +
+					L" — click the version, top right.", Result::Ok, true, found->ms);
+			}
+			else
+			{
+				append(L"Up to date.", Result::Ok, true, found->ms);
+			}
+			InvalidateRect(window, nullptr, FALSE);
+			return 0;
+		}
+		case WM_INJECT_DONE:
+		{
+			ui.injecting = false;
+			const std::unique_ptr<std::wstring> message(reinterpret_cast<std::wstring*>(lParam));
+			refreshPatchStatus();
+			refreshInjectLabel();
+			if (wParam)
+			{
+				noteOk(L"The patch is running in Black Ops III.", ui.injectWatch);
+			}
+			else if (ui.patch.state == inject::State::PatchNotLoaded &&
+				!ui.patch.gate.ready())
+			{
+				// inject::run() refuses with the gate's own wording, which
+				// names the game build ("Ready: September 2026, menu up").
+				// That build date means nothing to a player, so say it the
+				// way the Setup tab does instead.
+				noteFail(patchStateDetail(), ui.injectWatch);
+			}
+			else
+			{
+				noteFail(message ? *message : std::wstring(L"Could not start the patch."),
+					ui.injectWatch);
+			}
+			return 0;
+		}
+		case WM_TIMER:
+		{
+			bool repaint = refreshPatchStatus();
+
+			const bool wantAuto = ui.autoInject || ui.injectWhenGameAppears;
+			if (wantAuto && !ui.injecting &&
+				ui.patch.state == inject::State::PatchNotLoaded &&
+				ui.patch.pid != 0 && ui.patch.pid != ui.lastTriedPid &&
+				ui.patch.gate.ready())
+			{
+				ui.lastTriedPid = ui.patch.pid;
+				startInjection();
+				repaint = true;
+			}
+			if (ui.patch.state == inject::State::GameNotRunning)
+			{
+				ui.lastTriedPid = 0;
+			}
+
+			if (const std::wstring line = cfg::lastLineOf(ui.unlockLogPath);
+				line != ui.unlockLog)
+			{
+				const bool first = ui.unlockLog.empty();
+				ui.unlockLog = line;
+				// What the patch itself reported back about the last write.
+				if (!line.empty() && !first)
+				{
+					append(L"Patch: " + line, Result::Ok, false, 0);
+				}
+				repaint = true;
+			}
+			if (const std::uint64_t modified = ui.config.modified();
+				modified != 0 && modified != ui.lastModified)
+			{
+				reloadFromDisk();
+				repaint = true;
+			}
+			if (repaint)
+			{
+				InvalidateRect(window, nullptr, FALSE);
+			}
+			return 0;
+		}
+		case WM_DPICHANGED:
+			ui.dpi = HIWORD(wParam);
+			destroyFonts();
+			createFonts();
+			layout();
+			if (const RECT* suggested = reinterpret_cast<RECT*>(lParam))
+			{
+				SetWindowPos(window, nullptr, suggested->left, suggested->top,
+					suggested->right - suggested->left, suggested->bottom - suggested->top,
+					SWP_NOZORDER | SWP_NOACTIVATE);
+			}
+			InvalidateRect(window, nullptr, TRUE);
+			return 0;
+		case WM_KEYDOWN:
+			if (wParam == VK_ESCAPE)
+			{
+				DestroyWindow(window);
+				return 0;
+			}
+			if (wParam == VK_TAB)
+			{
+				ui.tab = ui.tab == Tab::Setup ? Tab::Unlocks
+					: (ui.tab == Tab::Unlocks ? Tab::Stats : Tab::Setup);
+				layout();
+				if (ui.tab == Tab::Stats)
+				{
+					refilterStats();
+				}
+				InvalidateRect(window, nullptr, FALSE);
+				return 0;
+			}
+			break;
+		case WM_CLOSE:
+			DestroyWindow(window);
+			return 0;
+		case WM_DESTROY:
+			PostQuitMessage(0);
+			return 0;
+		default:
+			break;
+		}
+		return DefWindowProcW(window, message, wParam, lParam);
+	}
+
+	void showError(const std::wstring& text)
+	{
+		MessageBoxW(nullptr, text.c_str(), L"T7 Patch settings", MB_ICONERROR | MB_OK);
+	}
+
+	bool createWindow(HINSTANCE instance)
+	{
+		WNDCLASSEXW windowClass{};
+		windowClass.cbSize = sizeof(windowClass);
+		windowClass.lpfnWndProc = windowProc;
+		windowClass.hInstance = instance;
+		windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+		windowClass.hbrBackground = nullptr;
+		windowClass.lpszClassName = L"T7PatchSettings";
+
+		// Resource 1 is the app icon (assets/app.rc, compiled by build.ps1
+		// through windres). Explorer and the taskbar find it on their own;
+		// the title bar and alt-tab only show it if the class carries it.
+		// Built without windres these come back null, which is the old look.
+		windowClass.hIcon = static_cast<HICON>(LoadImageW(instance,
+			MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+			GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+		windowClass.hIconSm = static_cast<HICON>(LoadImageW(instance,
+			MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+			GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+		if (!RegisterClassExW(&windowClass))
+		{
+			showError(L"RegisterClassExW failed.");
+			return false;
+		}
+
+		const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+		ui.window = CreateWindowExW(0, windowClass.lpszClassName, L"T7 Patch",
+			style, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, nullptr, nullptr, instance, nullptr);
+		if (!ui.window)
+		{
+			showError(L"CreateWindowExW failed.");
+			return false;
+		}
+
+		ui.dpi = windowDpi(ui.window);
+		createFonts();
+		ui.fieldBrush = CreateSolidBrush(theme::field.ref());
+		enableDarkTitleBar(ui.window);
+
+		RECT frame{ 0, 0, scale(kWindowWidth), scale(kWindowHeight) };
+		AdjustWindowRect(&frame, style, FALSE);
+		const int width = frame.right - frame.left;
+		const int height = frame.bottom - frame.top;
+		SetWindowPos(ui.window, nullptr,
+			(GetSystemMetrics(SM_CXSCREEN) - width) / 2,
+			(GetSystemMetrics(SM_CYSCREEN) - height) / 2,
+			width, height, SWP_NOZORDER);
+
+		const DWORD fieldStyle = WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL;
+		ui.nameField = CreateWindowExW(0, L"EDIT", L"", fieldStyle, 0, 0, 10, 10,
+			ui.window, reinterpret_cast<HMENU>(kEditName), instance, nullptr);
+		ui.passwordField = CreateWindowExW(0, L"EDIT", L"", fieldStyle, 0, 0, 10, 10,
+			ui.window, reinterpret_cast<HMENU>(kEditPassword), instance, nullptr);
+		ui.searchField = CreateWindowExW(0, L"EDIT", L"", fieldStyle, 0, 0, 10, 10,
+			ui.window, reinterpret_cast<HMENU>(kEditSearch), instance, nullptr);
+		ui.valueField = CreateWindowExW(0, L"EDIT", L"", fieldStyle | ES_NUMBER,
+			0, 0, 10, 10, ui.window, reinterpret_cast<HMENU>(kEditValue), instance, nullptr);
+		SendMessageW(ui.searchField, EM_SETLIMITTEXT, 64, 0);
+		SendMessageW(ui.valueField, EM_SETLIMITTEXT, 10, 0);
+
+		SendMessageW(ui.nameField, EM_SETLIMITTEXT, 15, 0); // the patch's name buffer
+		SendMessageW(ui.passwordField, EM_SETLIMITTEXT, 1023, 0);
+
+		layout();
+		SetTimer(ui.window, 1, 500, nullptr);
+		return true;
+	}
+
+	int runPrintMode(const cfg::Config& config)
+	{
+		FILE* out = stdout;
+		if (AttachConsole(ATTACH_PARENT_PROCESS))
+		{
+			if (FILE* attached = freopen("CONOUT$", "w", stdout))
+			{
+				out = attached;
+			}
+		}
+
+		std::fwprintf(out, L"config          %ls\n", config.path().c_str());
+		std::fwprintf(out, L"exists          %ls\n", config.exists() ? L"true" : L"false");
+		std::fwprintf(out, L"playername      %ls\n",
+			widen(config.get("playername", "Unknown Soldier")).c_str());
+		std::fwprintf(out, L"isfriendsonly   %ls\n",
+			config.flag("isfriendsonly", true) ? L"true" : L"false");
+		std::fwprintf(out, L"autoinstallmods %ls\n",
+			config.flag("autoinstallmods", false) ? L"true" : L"false");
+		std::fwprintf(out, L"autoinject      %ls\n",
+			config.flag("autoinject", false) ? L"true" : L"false");
+		std::fwprintf(out, L"unlockall       %ls\n",
+			config.flag("unlockall", false) ? L"true" : L"false");
+		std::fwprintf(out, L"unlockprofile   %ls\n",
+			config.flag("unlockprofile", false) ? L"true" : L"false");
+		const int key = config.vkey("unlockallkey", 0x79);
+		std::fwprintf(out, L"unlockallkey    0x%02x (%ls)\n", key, hotkeyName(key).c_str());
+		std::fwprintf(out, L"write items     %ls\n",
+			config.flag("unlock_items", true) ? L"true" : L"false");
+		std::fwprintf(out, L"write levels    %ls\n",
+			config.flag("unlock_levels", true) ? L"true" : L"false");
+		std::fwprintf(out, L"write pro       %ls\n",
+			config.flag("unlock_pro", true) ? L"true" : L"false");
+		std::fwprintf(out, L"write bits      %ls\n",
+			config.flag("unlock_bits", true) ? L"true" : L"false");
+		std::fwprintf(out, L"write music     %ls\n",
+			config.flag("unlock_music", true) ? L"true" : L"false");
+		std::fwprintf(out, L"patch dll       %ls\n", ui.patchDll.c_str());
+		std::fwprintf(out, L"game pid        %lu\n", ui.patch.pid);
+		std::fwprintf(out, L"patch state     %ls\n", patchStateText().c_str());
+		std::fwprintf(out, L"game build      %ls\n", ui.patch.gate.build.c_str());
+		std::fwprintf(out, L"gate            %ls\n", ui.patch.gate.describe().c_str());
+		std::fflush(out);
+		return 0;
+	}
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
+{
+	std::wstring explicitPath;
+	bool printOnly = false;
+	bool injectOnly = false;
+	int argumentCount = 0;
+	if (LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount))
+	{
+		for (int i = 1; i < argumentCount; ++i)
+		{
+			const std::wstring argument = arguments[i];
+			if (argument == L"-print" || argument == L"--print" || argument == L"/print")
+			{
+				printOnly = true;
+			}
+			else if (argument == L"-inject" || argument == L"--inject" || argument == L"/inject")
+			{
+				injectOnly = true;
+			}
+			else
+			{
+				explicitPath = argument;
+			}
+		}
+		LocalFree(arguments);
+	}
+
+	ui.patchDll = inject::findPatchDll();
+
+	if (!ui.config.load(cfg::findConfig(explicitPath)))
+	{
+		showError(L"Could not read " + ui.config.path());
+		return 1;
+	}
+
+	if (printOnly)
+	{
+		ui.patch = inject::status(ui.patchDll);
+		return runPrintMode(ui.config);
+	}
+
+	if (injectOnly)
+	{
+		std::wstring message;
+		const bool ok = inject::run(ui.patchDll, message);
+		MessageBoxW(nullptr, message.c_str(), L"T7 Patch",
+			ok ? MB_ICONINFORMATION | MB_OK : MB_ICONWARNING | MB_OK);
+		return ok ? 0 : 1;
+	}
+
+	enableDpiAwareness();
+
+	Gdiplus::GdiplusStartupInput startupInput;
+	ULONG_PTR gdiplusToken = 0;
+	if (Gdiplus::GdiplusStartup(&gdiplusToken, &startupInput, nullptr) != Gdiplus::Ok)
+	{
+		showError(L"GDI+ failed to start.");
+		return 1;
+	}
+
+	if (!createWindow(instance))
+	{
+		Gdiplus::GdiplusShutdown(gdiplusToken);
+		return 1;
+	}
+
+	adoptConfig();
+	refilterStats();
+	{
+		const std::wstring configPath = ui.config.path();
+		const auto cut = configPath.find_last_of(L"\\/");
+		ui.unlockLogPath = (cut == std::wstring::npos)
+			? std::wstring(L"t7patch.unlocks.log")
+			: configPath.substr(0, cut + 1) + L"t7patch.unlocks.log";
+		ui.unlockLog = cfg::lastLineOf(ui.unlockLogPath);
+	}
+	refreshPatchStatus();
+	refreshInjectLabel();
+	SetWindowTextW(ui.nameField, widen(ui.config.get("playername", "Unknown Soldier")).c_str());
+	SetWindowTextW(ui.passwordField, widen(ui.config.get("networkpassword")).c_str());
+	setStatus(describeTarget());
+	startUpdateCheck();
+
+	ShowWindow(ui.window, SW_SHOW);
+	UpdateWindow(ui.window);
+
+	MSG message{};
+	while (GetMessageW(&message, nullptr, 0, 0) > 0)
+	{
+		TranslateMessage(&message);
+		DispatchMessageW(&message);
+	}
+
+	destroyFonts();
+	if (ui.fieldBrush)
+	{
+		DeleteObject(ui.fieldBrush);
+	}
+	Gdiplus::GdiplusShutdown(gdiplusToken);
+	return 0;
+}
