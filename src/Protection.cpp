@@ -2,6 +2,7 @@
 #include "StatsUnlock.h"
 #include "LootSpin.h"
 #include "StatsEditor.h"
+#include "StatsDdl.h"
 
 #include <mutex>
 
@@ -556,6 +557,9 @@ namespace
         int gumspin = 0;
         int gumspin_interval = 250;
         bool statsdump = false;
+        // Which session mode's stats tree the stats writer and dump work on:
+        // auto, mp, zm or cp (see stats_ddl::Tree).
+        std::string statsmode = "auto";
         int unlockallkey = UNLOCK_ALL_DEFAULT_KEY;
         std::string networkpassword;
         bool exists = false;
@@ -608,6 +612,7 @@ namespace
                 outfile << "gumspin=" << gumspin << '\n';
                 outfile << "gumspin_interval=" << gumspin_interval << '\n';
                 outfile << "statsdump=" << (statsdump ? 1 : 0) << '\n';
+                outfile << "statsmode=" << statsmode << '\n';
                 outfile << "networkpassword=" << networkpassword << '\n';
             }
             outfile.close();
@@ -693,6 +698,15 @@ namespace
                 case FNV32("statsdump"):
                     statsdump = parse_flag(value) == 1;
                     break;
+                case FNV32("statsmode"):
+                {
+                    // Anything unrecognised means auto, never a guess at a tree:
+                    // a write into the wrong tree changes a different stat.
+                    stats_ddl::Tree parsed = stats_ddl::Tree::Auto;
+                    stats_ddl::ParseTree(trim(value), parsed);
+                    statsmode = stats_ddl::TreeName(parsed);
+                    break;
+                }
                 case FNV32("unlockallkey"):
                     unlockallkey = parse_vkey(value);
                     break;
@@ -738,6 +752,11 @@ namespace
         {
             loot_spin::RequestSpins(user_config.gumspin, user_config.gumspin_interval);
         }
+
+        // Which session mode's stats tree the stats writer and dump work on.
+        stats_ddl::Tree statsTree = stats_ddl::Tree::Auto;
+        stats_ddl::ParseTree(user_config.statsmode, statsTree);
+        stats_ddl::TargetTree().store(statsTree);
 
 #if T7_STATS_DUMP_ENABLED
         if (user_config.statsdump)

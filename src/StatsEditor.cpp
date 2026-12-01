@@ -31,16 +31,12 @@
 namespace
 {
 	using DdlGetUInt = unsigned int(__fastcall*)(void* cursor, void* context);
-	using StatsRootForMode = void* (__fastcall*)(int mode);
 
 	const auto ReadUInt = reinterpret_cast<DdlGetUInt>(REBASE(0x24A9480));
-	const auto StatsRoot = reinterpret_cast<StatsRootForMode>(REBASE(0x1E92890));
 
 	using stats_ddl::Cursor;
 	using stats_ddl::Index;
 	using stats_ddl::Name;
-
-	constexpr int kStatsFileType = 1;
 
 	// Budgets. The per-frame pair is what keeps the menu responsive.
 	constexpr std::size_t kMaxRecipes = 60000;
@@ -86,7 +82,7 @@ namespace
 		std::size_t next = 0;
 		void* context = nullptr;
 		void* root = nullptr;
-		bool isMp = false;
+		stats_ddl::Tree tree = stats_ddl::Tree::Auto;
 		int mode = 0;
 		int written = 0;
 		int missed = 0;
@@ -174,13 +170,43 @@ namespace
 		}
 	}
 
+	// Trees this build carries a baked schema for.
+	bool hasSchema(stats_ddl::Tree tree)
+	{
+		switch (tree)
+		{
+		case stats_ddl::Tree::Mp:
+		case stats_ddl::Tree::Zm:
+			return true;
+#ifdef T7_HAVE_CP_SCHEMA
+		case stats_ddl::Tree::Cp:
+			return true;
+#endif
+		default:
+			return false;
+		}
+	}
+
 	void plan(Job& job)
 	{
-		const DdlStruct* structs = job.isMp ? kMpStructs : kZmStructs;
-		const DdlMember* members = job.isMp ? kMpMembers : kZmMembers;
-		const int structCount = job.isMp
-			? static_cast<int>(std::size(kMpStructs))
-			: static_cast<int>(std::size(kZmStructs));
+		// plan() only runs for a tree that hasSchema() accepted.
+		const DdlStruct* structs = kMpStructs;
+		const DdlMember* members = kMpMembers;
+		int structCount = static_cast<int>(std::size(kMpStructs));
+		if (job.tree == stats_ddl::Tree::Zm)
+		{
+			structs = kZmStructs;
+			members = kZmMembers;
+			structCount = static_cast<int>(std::size(kZmStructs));
+		}
+#ifdef T7_HAVE_CP_SCHEMA
+		else if (job.tree == stats_ddl::Tree::Cp)
+		{
+			structs = kCpStructs;
+			members = kCpMembers;
+			structCount = static_cast<int>(std::size(kCpStructs));
+		}
+#endif
 
 		const DdlStruct& root = structs[0];
 		for (int i = 0; i < root.memberCount; ++i)
@@ -320,7 +346,7 @@ namespace
 		snprintf(message, sizeof(message),
 			"%s tree, mode %d: %d values (%d unreachable, %d too deep, %d unreadable type) "
 			"in %llu ms",
-			job.isMp ? "mp" : "zm", job.mode, job.written, job.missed, job.skippedDeep,
+			stats_ddl::TreeName(job.tree), job.mode, job.written, job.missed, job.skippedDeep,
 			job.skippedType, GetTickCount64() - job.started);
 		setReport(message);
 		job = Job{};
@@ -372,44 +398,33 @@ namespace
 	// Sets a job up; false means the tree is not there yet.
 	bool startJob()
 	{
-		const int mode = Com_SessionMode_GetMode();
-
-		void* context = nullptr;
-		int usedMode = mode;
-		for (const int candidate : { mode, 0, 1, 2 })
+		// `statsmode` picks the tree; auto dumps whatever the game is in.
+		const stats_ddl::Tree want = stats_ddl::TargetTree().load();
+		stats_ddl::TreeSlot slot;
+		if (!stats_ddl::FindTree(want, slot))
 		{
-			if (candidate < 0 || candidate > 3)
-			{
-				continue;
-			}
-			if (void* found = LiveStats_Core_GetDDLContext(CONTROLLER_INDEX_0, candidate))
-			{
-				context = found;
-				usedMode = candidate;
-				break;
-			}
-		}
-
-		void* root = StatsRoot(usedMode);
-		if (!root)
-		{
-			root = LiveStats_Core_GetRootDDLState(kStatsFileType);
-		}
-		if (!context || !root)
-		{
-			setReport("waiting for the stats tree");
+			setReport(want == stats_ddl::Tree::Auto
+				? std::string("waiting for the stats tree")
+				: std::string("waiting for the ") + stats_ddl::TreeName(want) +
+					" stats tree - play or open that mode once so the game loads it");
 			return false;
 		}
 
-		// Which tree: these two members exist only in the multiplayer one.
-		Cursor probe;
-		const bool isMp = stats_ddl::Walk(root, probe, { Name("playerstatsbygametype") }) &&
-			stats_ddl::Walk(root, probe, { Name("weaponacvstats") });
+		// Only a tree with a baked schema can be walked; guessing one (as an earlier
+		// version did for anything that was not multiplayer) reads the wrong paths.
+		if (!hasSchema(slot.tree))
+		{
+			setReport(slot.tree == stats_ddl::Tree::Auto
+				? "the stats tree was not recognised - nothing dumped"
+				: "no schema is built into this patch for that stats tree yet - nothing dumped");
+			return true;
+		}
 
+		const int usedMode = slot.mode;
 		g_job = Job{};
-		g_job.context = context;
-		g_job.root = root;
-		g_job.isMp = isMp;
+		g_job.context = slot.context;
+		g_job.root = slot.root;
+		g_job.tree = slot.tree;
 		g_job.mode = usedMode;
 		g_job.started = GetTickCount64();
 		plan(g_job);
@@ -432,14 +447,14 @@ namespace
 			}
 			std::fprintf(file, "# t7patch stats dump %s\n", stamp);
 			std::fprintf(file, "# tree=%s mode=%d paths=%zu\n",
-				isMp ? "mp" : "zm", usedMode, g_job.recipes.size());
+				stats_ddl::TreeName(g_job.tree), usedMode, g_job.recipes.size());
 			std::fprintf(file, "# edit a line and feed it back through unlock_custom\n");
 			std::fclose(file);
 		}
 
 		char message[160]{};
 		snprintf(message, sizeof(message), "%s tree, mode %d: reading %zu paths",
-			isMp ? "mp" : "zm", usedMode, g_job.recipes.size());
+			stats_ddl::TreeName(g_job.tree), usedMode, g_job.recipes.size());
 		setReport(message);
 		g_job.active = true;
 		return true;

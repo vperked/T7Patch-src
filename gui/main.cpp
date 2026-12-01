@@ -471,14 +471,54 @@ namespace
 	}
 
 	// Recomputes which stats match the search box.
+	// Highest playerstatslist index the editor will offer by hand. The game
+	// bounds-checks the real arrays and the patch refuses anything it cannot
+	// walk, so an index past the end costs a refused write, not a crash.
+	constexpr int kMaxStatIndex = 4095;
+
+	bool isRawIndex(int index)
+	{
+		return index >= statNameCount();
+	}
+
+	// Name for a row, or a placeholder when it is an index with no name.
+	std::wstring statLabel(int index)
+	{
+		if (isRawIndex(index))
+		{
+			wchar_t raw[64]{};
+			_snwprintf(raw, 63, L"stat %d (no name in this list)", index);
+			return raw;
+		}
+		wchar_t wide[128]{};
+		MultiByteToWideChar(CP_UTF8, 0, statNames()[index], -1, wide, 127);
+		return wide;
+	}
+
 	void refilterStats()
 	{
 		const std::string needle = lowered(narrow(fieldText(ui.searchField)));
 		ui.statMatches.clear();
+
+		// A plain number reaches that index directly. Campaign stats have no
+		// name table in the patch, so this is the only way to touch them.
+		if (!needle.empty() &&
+			needle.find_first_not_of("0123456789") == std::string::npos)
+		{
+			const long typed = strtol(needle.c_str(), nullptr, 10);
+			if (typed >= 0 && typed <= kMaxStatIndex)
+			{
+				ui.statMatches.push_back(static_cast<int>(typed));
+			}
+		}
 		const char* const* names = statNames();
 		const int count = statNameCount();
 		for (int i = 0; i < count; ++i)
 		{
+			if (!ui.statMatches.empty() && ui.statMatches.front() == i)
+			{
+				continue;   // already added as a typed index
+			}
 			if (needle.empty() || lowered(names[i]).find(needle) != std::string::npos)
 			{
 				ui.statMatches.push_back(i);
@@ -1630,7 +1670,7 @@ namespace
 	void onApplyStatClicked()
 	{
 		const Stopwatch watch;
-		if (ui.statSelected < 0 || ui.statSelected >= statNameCount())
+		if (ui.statSelected < 0 || ui.statSelected > kMaxStatIndex)
 		{
 			noteFail(L"Apply — pick a stat from the list first.");
 			return;
@@ -1683,8 +1723,8 @@ namespace
 		ui.lastModified = ui.config.modified();
 
 		wchar_t message[200]{};
-		_snwprintf(message, 199, L"Set %hs to %ld — it lands the next time the "
-			L"menu refreshes.", statNames()[ui.statSelected], value);
+		_snwprintf(message, 199, L"Set %ls to %ld — it lands the next time the "
+			L"menu refreshes.", statLabel(ui.statSelected).c_str(), value);
 		noteOk(message, watch);
 	}
 
@@ -1747,8 +1787,8 @@ namespace
 				ui.statScroll = 0;
 				refilterStats();
 				setStatus(ui.statsAreMp
-					? L"Showing multiplayer stats."
-					: L"Showing zombies stats.");
+					? L"Showing multiplayer stat names — writes land in whichever mode you play."
+					: L"Showing zombies stat names — writes land in whichever mode you play.");
 			}
 			break;
 		}
@@ -2249,7 +2289,7 @@ namespace
 		}
 		else
 		{
-			drawText(dc, L"For advanced users: set one of the game's own counters by hand.",
+			drawText(dc, L"Advanced: edit the game's own counters. Type a number to reach one by index.",
 				ui.fontSub, theme::textFaint, ui.box.statsIntro);
 			drawText(dc, L"Find a stat", ui.fontLabel, theme::text, ui.box.searchLabel);
 
@@ -2272,9 +2312,8 @@ namespace
 				RECT name = ui.box.statRows[i];
 				name.left += scale(12);
 				name.right -= scale(60);
-				wchar_t wide[128]{};
-				MultiByteToWideChar(CP_UTF8, 0, statNames()[index], -1, wide, 127);
-				drawText(dc, wide, ui.fontBody, chosen ? theme::accent : theme::text, name,
+				drawText(dc, statLabel(index), ui.fontBody,
+					chosen ? theme::accent : theme::text, name,
 					DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
 				wchar_t position[32]{};

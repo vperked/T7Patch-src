@@ -24,8 +24,11 @@
 // shift (GameBuild.h), so the February RVAs are the same.
 
 #include "framework.h"
+#include "StatsSchema.h"
 
+#include <atomic>
 #include <cstddef>
+#include <string_view>
 
 namespace stats_ddl
 {
@@ -102,5 +105,163 @@ namespace stats_ddl
 	bool Walk(void* parent, Cursor& out, const Component (&path)[N])
 	{
 		return Walk(parent, out, path, N);
+	}
+
+	// ---------------------------------------------------------------------
+	// Which stats tree to work on
+	// ---------------------------------------------------------------------
+	//
+	// The game keeps one stats tree per session mode, and every tree has a
+	// `playerstatslist[N]/statvalue`, so an index written into the wrong tree
+	// silently changes a different stat. Mode numbers are not reliable enough
+	// to pick a tree by (at the frontend the current mode is a placeholder that
+	// holds the multiplayer tree), so a tree is recognised by member names that
+	// only it has, and a write is made only to a tree that identifies as the one
+	// asked for.
+
+	enum class Tree
+	{
+		Auto,   // whatever the game is in now (also: not recognised)
+		Mp,
+		Zm,
+		Cp,
+	};
+
+	inline const char* TreeName(Tree tree)
+	{
+		switch (tree)
+		{
+		case Tree::Mp: return "mp";
+		case Tree::Zm: return "zm";
+		case Tree::Cp: return "cp";
+		case Tree::Auto:
+		default:       return "auto";
+		}
+	}
+
+	// Parses a `statsmode` value; false leaves `tree` untouched.
+	inline bool ParseTree(std::string_view text, Tree& tree)
+	{
+		const auto same = [&](std::string_view word)
+		{
+			if (text.size() != word.size())
+				return false;
+			for (std::size_t i = 0; i < word.size(); ++i)
+			{
+				const char c = text[i];
+				if ((c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c) != word[i])
+					return false;
+			}
+			return true;
+		};
+
+		if (same("auto"))                              tree = Tree::Auto;
+		else if (same("mp") || same("multiplayer"))    tree = Tree::Mp;
+		else if (same("zm") || same("zombies"))        tree = Tree::Zm;
+		else if (same("cp") || same("campaign"))       tree = Tree::Cp;
+		else return false;
+		return true;
+	}
+
+	// Which tree `root` is, by root members only that tree has; Auto if none of
+	// the known signatures match.
+	inline Tree IdentifyTree(void* root)
+	{
+		if (!root)
+			return Tree::Auto;
+
+		Cursor probe;
+		const auto has = [&](const char* name) { return Walk(root, probe, { Name(name) }); };
+
+		if (has("playerstatsbygametype") && has("weaponacvstats"))
+			return Tree::Mp;
+		if (has("playerstatsbymap") && has("buildables"))
+			return Tree::Zm;
+#ifdef T7_HAVE_CP_SCHEMA
+		// Two root members the campaign tree has and neither of the others does
+		// (picked by tools/stats/gen_cp.py when it bakes the campaign schema).
+		if (has(kCpSignature[0]) && has(kCpSignature[1]))
+			return Tree::Cp;
+#endif
+		return Tree::Auto;
+	}
+
+	// The tree the user asked for (`statsmode` in t7patch.conf). Written by the
+	// config thread, read on the game thread.
+	inline std::atomic<Tree>& TargetTree()
+	{
+		static std::atomic<Tree> target{ Tree::Auto };
+		return target;
+	}
+
+	// A session mode's stats tree, as the game holds it.
+	struct TreeSlot
+	{
+		int mode = -1;
+		void* context = nullptr;      // this mode's DDL buffer
+		void* root = nullptr;         // root state of its tree
+		const char* rootSource = "mode root";
+		Tree tree = Tree::Auto;       // what the root identified as
+	};
+
+	namespace detail
+	{
+		using StatsRootForMode = void* (__fastcall*)(int mode);
+		inline const auto statsRootForMode = reinterpret_cast<StatsRootForMode>(REBASE(0x1E92890));
+
+		// The stats file the root members live in, as the game passes it.
+		inline constexpr int kStatsFileType = 1;
+	}
+
+	// Finds the session mode whose tree to use. Returns true when both the
+	// context and the root are there; otherwise `slot` still says what was
+	// found, for the "waiting for the stats tree" message.
+	//
+	// Auto keeps the long-standing behaviour: the current mode first, then the
+	// real modes 0..2, the first with a context winning, its root from the mode
+	// getter or else the file root. A named tree additionally needs the root to
+	// identify as that tree, and also looks at mode 3 (the frontend).
+	inline bool FindTree(Tree want, TreeSlot& slot)
+	{
+		slot = TreeSlot{};
+		const int current = Com_SessionMode_GetMode();
+		slot.mode = current;
+
+		const int candidates[] = { current, 0, 1, 2, 3 };
+		const int limit = want == Tree::Auto ? 4 : 5;   // Auto never tries the trailing 3
+		for (int i = 0; i < limit; ++i)
+		{
+			const int mode = candidates[i];
+			if (mode < 0 || mode > 3)
+				continue;
+
+			void* context = LiveStats_Core_GetDDLContext(CONTROLLER_INDEX_0, mode);
+			if (!context)
+				continue;
+
+			void* root = detail::statsRootForMode(mode);
+			const char* source = "mode root";
+			if (!root && want == Tree::Auto)
+			{
+				root = LiveStats_Core_GetRootDDLState(detail::kStatsFileType);
+				source = "file root";
+			}
+
+			if (want == Tree::Auto)
+			{
+				slot = TreeSlot{ mode, context, root, source, IdentifyTree(root) };
+				return context && root;
+			}
+
+			if (!root)
+				continue;
+			const Tree found = IdentifyTree(root);
+			if (found == want)
+			{
+				slot = TreeSlot{ mode, context, root, source, found };
+				return true;
+			}
+		}
+		return false;
 	}
 }

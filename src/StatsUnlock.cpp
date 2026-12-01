@@ -24,18 +24,13 @@ namespace
 {
 	using DdlGetUInt = unsigned int(__fastcall*)(void* cursor, void* context);
 	using DdlSetUInt = __int64(__fastcall*)(void* cursor, void* context, int value);
-	using StatsRootForMode = void* (__fastcall*)(int mode);
 
 	const auto DDL_ReadUInt = reinterpret_cast<DdlGetUInt>(REBASE(0x24A9480));
 	const auto DDL_WriteUInt = reinterpret_cast<DdlSetUInt>(REBASE(0x24A9EC0));
-	const auto LiveStats_StatsRootForMode = reinterpret_cast<StatsRootForMode>(REBASE(0x1E92890));
 
 	using stats_ddl::Cursor;
 	using stats_ddl::Index;
 	using stats_ddl::Name;
-
-	// The stats file the root members live in, as the game passes it.
-	constexpr int kStatsFileType = 1;
 
 	SRWLOCK g_selectionLock = SRWLOCK_INIT;
 	stats_unlock::Selection g_selection;
@@ -321,53 +316,39 @@ namespace
 		return LiveStats_Core_GetStableDDLContext(CONTROLLER_INDEX_0, mode);
 	}
 
-	// Picks a session mode the game actually holds a stats context for. The
-	// current mode comes first; at the frontend it can be a placeholder (3 was
-	// observed during start-up), so the real modes are tried after it.
-	int findModeWithContext(void** outContext)
-	{
-		const int current = Com_SessionMode_GetMode();
-		const int candidates[] = { current, 0, 1, 2 };
-		for (const int mode : candidates)
-		{
-			if (mode < 0 || mode > 3)
-			{
-				continue;
-			}
-			if (void* context = LiveStats_Core_GetDDLContext(CONTROLLER_INDEX_0, mode))
-			{
-				*outContext = context;
-				return mode;
-			}
-		}
-		*outContext = nullptr;
-		return current;
-	}
-
 	bool applyUnlocks()
 	{
-		void* context = nullptr;
-		const int mode = findModeWithContext(&context);
-
-		void* root = LiveStats_StatsRootForMode(mode);
-		const char* rootSource = "mode root";
-		if (!root)
+		// `statsmode` in t7patch.conf: a named tree is written only to the session
+		// mode whose tree identifies as that one; auto uses whatever the game is in.
+		const stats_ddl::Tree want = stats_ddl::TargetTree().load();
+		stats_ddl::TreeSlot slot;
+		if (!stats_ddl::FindTree(want, slot))
 		{
-			root = LiveStats_Core_GetRootDDLState(kStatsFileType);
-			rootSource = "file root";
-		}
-		if (!context || !root)
-		{
-			char message[160]{};
-			snprintf(message, sizeof(message),
-				"waiting for the stats tree (mode %d, context %p, root %p)",
-				mode, context, root);
+			char message[200]{};
+			if (want == stats_ddl::Tree::Auto)
+			{
+				snprintf(message, sizeof(message),
+					"waiting for the stats tree (mode %d, context %p, root %p)",
+					slot.mode, slot.context, slot.root);
+			}
+			else
+			{
+				snprintf(message, sizeof(message),
+					"waiting for the %s stats tree - play or open that mode once so the game loads it",
+					stats_ddl::TreeName(want));
+			}
 			setReport(message);
 			return false;
 		}
 
+		void* const context = slot.context;
+		void* const root = slot.root;
+		const int mode = slot.mode;
+		const char* const rootSource = slot.rootSource;
+		const stats_ddl::Tree tree = slot.tree;
+
 		const stats_unlock::Selection chosen = selection();
-		const bool wantItemArray = chosen.items || chosen.levels || chosen.pro;
+		bool wantItemArray = chosen.items || chosen.levels || chosen.pro;
 
 		void* stable = stableContextFor(mode);
 		if (stable == context)
@@ -379,12 +360,18 @@ namespace
 		Cursor itemArray;
 		if (wantItemArray && !walkMember(root, itemArray, stats_paths::itemStats))
 		{
-			char message[160]{};
-			snprintf(message, sizeof(message),
-				"the stats tree (%s, mode %d) has no %s member - nothing written",
-				rootSource, mode, stats_paths::itemStats);
-			setReport(message);
-			return false;
+			if (tree != stats_ddl::Tree::Cp)
+			{
+				char message[160]{};
+				snprintf(message, sizeof(message),
+					"the stats tree (%s, mode %d) has no %s member - nothing written",
+					rootSource, mode, stats_paths::itemStats);
+				setReport(message);
+				return false;
+			}
+			// The campaign tree has no item array: those categories do not apply to
+			// it, and the custom writes below still do.
+			wantItemArray = false;
 		}
 
 		// Only verifiable when items are in play; the check writes
@@ -454,9 +441,9 @@ namespace
 
 		char message[384]{};
 		snprintf(message, sizeof(message),
-			"%s mode %d: %d purchased, %d at level %d, %d pro flags, %d unlock bytes, "
+			"%s mode %d (%s tree): %d purchased, %d at level %d, %d pro flags, %d unlock bytes, "
 			"%d custom writes%s%s%s",
-			rootSource, mode, items, levels, chosen.weaponLevel, pros, bits, customWrites,
+			rootSource, mode, stats_ddl::TreeName(tree), items, levels, chosen.weaponLevel, pros, bits, customWrites,
 			stable ? " (both contexts)" : "",
 			badEntry.empty() ? "" : ". Could not parse: ",
 			badEntry.empty() ? "" : badEntry.c_str());
