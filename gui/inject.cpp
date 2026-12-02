@@ -1,4 +1,5 @@
 #include "inject.h"
+#include "util.h"
 
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
@@ -12,7 +13,6 @@
 
 #include <cstdint>
 #include <cstring>
-#include <vector>
 
 namespace inject
 {
@@ -20,7 +20,7 @@ namespace inject
 	{
 		constexpr const wchar_t* kGameImage = L"BlackOps3.exe";
 		constexpr const wchar_t* kPatchDllName = L"T7Patch.dll";
-		constexpr const char* kPatchKey = "serious_anticrash_2023";
+		constexpr char kPatchKey[] = "serious_anticrash_2023";
 		constexpr DWORD kRemoteCallTimeout = 20000;
 		constexpr DWORD kSteamAppId = 311210;
 
@@ -63,18 +63,12 @@ namespace inject
 			return text + L" (" + std::to_wstring(code) + L")";
 		}
 
-		std::wstring parentOf(const std::wstring& path)
+		// Closes a process handle when the scope ends.
+		struct ScopedHandle
 		{
-			const auto slash = path.find_last_of(L"\\/");
-			return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
-		}
-
-		bool fileExists(const std::wstring& path)
-		{
-			const DWORD attributes = GetFileAttributesW(path.c_str());
-			return attributes != INVALID_FILE_ATTRIBUTES &&
-				!(attributes & FILE_ATTRIBUTE_DIRECTORY);
-		}
+			HANDLE handle;
+			~ScopedHandle() { CloseHandle(handle); }
+		};
 
 		DWORD findGamePid()
 		{
@@ -157,38 +151,41 @@ namespace inject
 				out, sizeof(T), &read) && read == sizeof(T);
 		}
 
-		// Finds a module in the target by file name, returning its base and path.
-		bool findRemoteModule(DWORD pid, const std::wstring& name,
-			HMODULE* base, std::wstring* fullPath)
+		struct RemoteModules
 		{
+			HMODULE game = nullptr;      // BlackOps3.exe's image base
+			HMODULE patch = nullptr;     // the patch DLL's base, when loaded
+			std::wstring patchPath;
+		};
+
+		// Finds the game image and the patch DLL (by file name) in one module
+		// snapshot; the window asks twice a second while the game runs.
+		RemoteModules findModules(DWORD pid, const std::wstring& patchName)
+		{
+			RemoteModules found;
 			const HANDLE snapshot = CreateToolhelp32Snapshot(
 				TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
 			if (snapshot == INVALID_HANDLE_VALUE)
 			{
-				return false;
+				return found;
 			}
 
 			MODULEENTRY32W entry{};
 			entry.dwSize = sizeof(entry);
-			bool found = false;
 			if (Module32FirstW(snapshot, &entry))
 			{
 				do
 				{
-					if (_wcsicmp(entry.szModule, name.c_str()) == 0)
+					if (!found.game && _wcsicmp(entry.szModule, kGameImage) == 0)
 					{
-						if (base)
-						{
-							*base = entry.hModule;
-						}
-						if (fullPath)
-						{
-							*fullPath = entry.szExePath;
-						}
-						found = true;
-						break;
+						found.game = entry.hModule;
 					}
-				} while (Module32NextW(snapshot, &entry));
+					if (!found.patch && _wcsicmp(entry.szModule, patchName.c_str()) == 0)
+					{
+						found.patch = entry.hModule;
+						found.patchPath = entry.szExePath;
+					}
+				} while (!(found.game && found.patch) && Module32NextW(snapshot, &entry));
 			}
 			CloseHandle(snapshot);
 			return found;
@@ -198,6 +195,76 @@ namespace inject
 		{
 			const auto slash = path.find_last_of(L"\\/");
 			return slash == std::wstring::npos ? path : path.substr(slash + 1);
+		}
+
+		// The RVA of a named export in a PE64 file read as data (not mapped as
+		// an image), or 0.
+		std::uintptr_t exportRvaInFile(const BYTE* base, std::size_t size, const char* wanted)
+		{
+			const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+			if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+				static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > size)
+			{
+				return 0;
+			}
+			const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+			if (nt->Signature != IMAGE_NT_SIGNATURE ||
+				nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+			{
+				return 0;
+			}
+
+			const IMAGE_SECTION_HEADER* sections = IMAGE_FIRST_SECTION(nt);
+			const WORD sectionCount = nt->FileHeader.NumberOfSections;
+
+			// RVA -> file offset, using the section table.
+			const auto offsetOf = [&](DWORD rva) -> const BYTE*
+			{
+				for (WORD i = 0; i < sectionCount; ++i)
+				{
+					const DWORD start = sections[i].VirtualAddress;
+					const DWORD length = sections[i].Misc.VirtualSize
+						? sections[i].Misc.VirtualSize : sections[i].SizeOfRawData;
+					if (rva >= start && rva < start + length)
+					{
+						// Only what the file really holds: a section table
+						// that points past the end is not followed.
+						const std::size_t offset = static_cast<std::size_t>(
+							sections[i].PointerToRawData) + (rva - start);
+						return offset < size ? base + offset : nullptr;
+					}
+				}
+				return nullptr;
+			};
+
+			const IMAGE_DATA_DIRECTORY& directory =
+				nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+			if (directory.VirtualAddress == 0)
+			{
+				return 0;
+			}
+			const auto* exports =
+				reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(offsetOf(directory.VirtualAddress));
+			if (!exports)
+			{
+				return 0;
+			}
+			const auto* names = reinterpret_cast<const DWORD*>(offsetOf(exports->AddressOfNames));
+			const auto* ordinals = reinterpret_cast<const WORD*>(offsetOf(exports->AddressOfNameOrdinals));
+			const auto* functions = reinterpret_cast<const DWORD*>(offsetOf(exports->AddressOfFunctions));
+			if (!names || !ordinals || !functions)
+			{
+				return 0;
+			}
+			for (DWORD i = 0; i < exports->NumberOfNames && i < 65536; ++i)
+			{
+				const auto* name = reinterpret_cast<const char*>(offsetOf(names[i]));
+				if (name && strcmp(name, wanted) == 0)
+				{
+					return functions[ordinals[i]];
+				}
+			}
+			return 0;
 		}
 
 		// Reads an export's RVA straight out of the DLL file. Mapping the file
@@ -230,66 +297,7 @@ namespace inject
 				return 0;
 			}
 
-			std::uintptr_t result = 0;
-			const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-			if (dos->e_magic == IMAGE_DOS_SIGNATURE)
-			{
-				const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-				if (dos->e_lfanew > 0 &&
-					static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) <= mappedBytes &&
-					nt->Signature == IMAGE_NT_SIGNATURE &&
-					nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
-				{
-					const IMAGE_SECTION_HEADER* sections = IMAGE_FIRST_SECTION(nt);
-					const WORD sectionCount = nt->FileHeader.NumberOfSections;
-
-					// RVA -> file offset, using the section table.
-					const auto offsetOf = [&](DWORD rva) -> const BYTE*
-					{
-						for (WORD i = 0; i < sectionCount; ++i)
-						{
-							const DWORD start = sections[i].VirtualAddress;
-							const DWORD size = sections[i].Misc.VirtualSize
-								? sections[i].Misc.VirtualSize : sections[i].SizeOfRawData;
-							if (rva >= start && rva < start + size)
-							{
-								// Only what the file really holds: a section table
-								// that points past the end is not followed.
-								const std::size_t offset = static_cast<std::size_t>(
-									sections[i].PointerToRawData) + (rva - start);
-								return offset < mappedBytes ? base + offset : nullptr;
-							}
-						}
-						return nullptr;
-					};
-
-					const IMAGE_DATA_DIRECTORY& directory =
-						nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-					if (directory.VirtualAddress != 0)
-					{
-						if (const auto* exports =
-							reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(offsetOf(directory.VirtualAddress)))
-						{
-							const auto* names = reinterpret_cast<const DWORD*>(offsetOf(exports->AddressOfNames));
-							const auto* ordinals = reinterpret_cast<const WORD*>(offsetOf(exports->AddressOfNameOrdinals));
-							const auto* functions = reinterpret_cast<const DWORD*>(offsetOf(exports->AddressOfFunctions));
-							if (names && ordinals && functions)
-							{
-								for (DWORD i = 0; i < exports->NumberOfNames && i < 65536; ++i)
-								{
-									const auto* name = reinterpret_cast<const char*>(offsetOf(names[i]));
-									if (name && strcmp(name, wanted) == 0)
-									{
-										result = functions[ordinals[i]];
-										break;
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-
+			const std::uintptr_t result = exportRvaInFile(base, mappedBytes, wanted);
 			UnmapViewOfFile(base);
 			return result;
 		}
@@ -333,18 +341,14 @@ namespace inject
 			}
 			return remote;
 		}
-	}
 
-	namespace
-	{
 		// Fills in the gate by reading the game's own state from outside.
-		Gate readGate(DWORD pid)
+		// `gameBase` is where BlackOps3.exe is mapped, null when not found.
+		Gate readGate(DWORD pid, HMODULE gameBase)
 		{
 			Gate gate;
 			gate.build = L"unrecognised";
-
-			HMODULE base = nullptr;
-			if (!findRemoteModule(pid, kGameImage, &base, nullptr))
+			if (!gameBase)
 			{
 				return gate;
 			}
@@ -355,17 +359,13 @@ namespace inject
 			{
 				return gate;
 			}
-			struct Closer
-			{
-				HANDLE handle;
-				~Closer() { CloseHandle(handle); }
-			} closer{ process };
+			const ScopedHandle closer{ process };
 
 			gate.ageSeconds = processAgeSeconds(process);
 			gate.oldEnough = gate.ageSeconds >= kMinimumAgeSeconds;
 			gate.hasWindow = hasVisibleWindow(pid);
 
-			const auto imageBase = reinterpret_cast<std::uintptr_t>(base);
+			const auto imageBase = reinterpret_cast<std::uintptr_t>(gameBase);
 
 			// Build fingerprint, straight out of the mapped headers.
 			IMAGE_DOS_HEADER dos{};
@@ -441,21 +441,20 @@ namespace inject
 
 	std::wstring findPatchDll()
 	{
-		wchar_t self[MAX_PATH]{};
-		const DWORD length = GetModuleFileNameW(nullptr, self, MAX_PATH);
-		const std::wstring directory = (length && length < MAX_PATH) ? parentOf(self) : L".";
+		const std::wstring self = util::exePath();
+		const std::wstring directory = self.empty() ? std::wstring(L".") : util::parentOf(self);
 
 		// Beside this exe, or in the project layout around it. Never relative to
 		// the working directory: whatever DLL answered to that name would be
 		// loaded into the game, and its DllMain runs before any check here.
 		const std::wstring candidates[] = {
 			directory + L"\\" + kPatchDllName,
-			parentOf(directory) + L"\\build\\" + kPatchDllName,
-			parentOf(directory) + L"\\" + kPatchDllName,
+			util::parentOf(directory) + L"\\build\\" + kPatchDllName,
+			util::parentOf(directory) + L"\\" + kPatchDllName,
 		};
 		for (const std::wstring& candidate : candidates)
 		{
-			if (fileExists(candidate))
+			if (util::fileExists(candidate))
 			{
 				return candidate;
 			}
@@ -473,24 +472,29 @@ namespace inject
 			return result;
 		}
 
-		std::wstring loadedPath;
 		const std::wstring name = patchDll.empty() ? kPatchDllName : fileNameOf(patchDll);
-		if (findRemoteModule(result.pid, name, nullptr, &loadedPath))
+		const RemoteModules modules = findModules(result.pid, name);
+		if (modules.patch)
 		{
 			result.state = State::PatchLoaded;
-			result.module = loadedPath;
+			result.module = modules.patchPath;
 		}
 		else
 		{
 			result.state = State::PatchNotLoaded;
 		}
-		result.gate = readGate(result.pid);
+		result.gate = readGate(result.pid, modules.game);
 		return result;
+	}
+
+	bool gameIsRunning()
+	{
+		return findGamePid() != 0;
 	}
 
 	bool run(const std::wstring& patchDll, std::wstring& message, bool force)
 	{
-		if (!fileExists(patchDll))
+		if (!util::fileExists(patchDll))
 		{
 			message = L"Cannot find " + patchDll;
 			return false;
@@ -513,7 +517,8 @@ namespace inject
 		}
 
 		const std::wstring name = fileNameOf(absolute);
-		if (findRemoteModule(pid, name, nullptr, nullptr))
+		const RemoteModules modules = findModules(pid, name);
+		if (modules.patch)
 		{
 			message = name + L" is already loaded in the game.";
 			return false;
@@ -521,7 +526,7 @@ namespace inject
 
 		// Starting the patch before the game is ready corrupts the game, so
 		// this is a refusal rather than a warning.
-		if (const Gate gate = readGate(pid); !gate.ready() && !force)
+		if (const Gate gate = readGate(pid, modules.game); !gate.ready() && !force)
 		{
 			message = gate.describe() + L" - not injecting yet.";
 			return false;
@@ -537,11 +542,7 @@ namespace inject
 			return false;
 		}
 
-		struct Closer
-		{
-			HANDLE handle;
-			~Closer() { CloseHandle(handle); }
-		} closer{ process };
+		const ScopedHandle closer{ process };
 
 		// 1. LoadLibraryW(path) in the game. kernel32 sits at the same address
 		//    in every process of the same architecture, so our own pointer
@@ -575,9 +576,10 @@ namespace inject
 		// 2. Find where it landed. The loader can take a moment to publish the
 		//    module, so give it a few tries.
 		HMODULE remoteBase = nullptr;
-		for (int attempt = 0; attempt < 20 && !remoteBase; ++attempt)
+		for (int attempt = 0; attempt < 20; ++attempt)
 		{
-			if (findRemoteModule(pid, name, &remoteBase, nullptr))
+			remoteBase = findModules(pid, name).patch;
+			if (remoteBase)
 			{
 				break;
 			}
@@ -614,7 +616,7 @@ namespace inject
 		}
 
 		// 5. zbr_run_gamemode_lui("serious_anticrash_2023") starts the patch.
-		void* remoteKey = writeRemote(process, kPatchKey, sizeof("serious_anticrash_2023"));
+		void* remoteKey = writeRemote(process, kPatchKey, sizeof(kPatchKey));
 		if (!remoteKey)
 		{
 			message = L"Loaded, but the start key could not be written: " +

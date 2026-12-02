@@ -170,13 +170,12 @@ namespace campaign_fixes
 			PatchDemonWithinDamageOverride(reinterpret_cast<std::uint8_t*>(scriptObject));
 			return result;
 		}
-
 	}
 
 	void InstallHooks()
 	{
 		// February and September 2026 builds share this RVA (it is before the
-		// September code-section deletion handled by GameBuild::get_live_rva).
+		// September code-section deletion handled by bo3::get_live_rva).
 		hooks::CreateHook(REBASE(0x12CC320), Scr_GscObjLinkHook, &Scr_GscObjLink, "Scr_GscObjLink");
 	}
 }

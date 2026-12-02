@@ -188,7 +188,8 @@ if (-not $NoGui) {
     )
     $guiLibs = @("-lgdiplus", "-lgdi32", "-luser32", "-ladvapi32", "-lshell32", "-lole32",
         "-lwinhttp")   # winhttp: the settings window checks GitHub for a newer release
-    $guiInputs = @("gui\main.cpp", "gui\config.cpp", "gui\inject.cpp")
+    $guiInputs = @("gui\main.cpp", "gui\config.cpp", "gui\inject.cpp", "gui\update.cpp",
+        "gui\util.cpp")
     if ($hasWindres) { $guiInputs += $guiResource }
 
     # The settings window holds its own exe open, so the linker cannot replace

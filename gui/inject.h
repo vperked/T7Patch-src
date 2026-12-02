@@ -61,6 +61,9 @@ namespace inject
 
 	Status status(const std::wstring& patchDll);
 
+	// True while BlackOps3.exe is running. Never opens the process.
+	bool gameIsRunning();
+
 	// Injects and starts the patch. Refuses unless the gate is open, so a
 	// too-early injection cannot take the game down; `force` skips that check
 	// and is only reachable from the command line. `message` always explains

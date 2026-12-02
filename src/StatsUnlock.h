@@ -36,13 +36,16 @@ namespace stats_unlock
 		//
 		// A component is `name`, `name[index]` or `name[*]`, where `[*]`
 		// repeats until the array runs out. One `[*]` per entry, and an array
-	// member always needs an index or a `[*]`: both are refused otherwise.
+		// member always needs an index or a `[*]`: both are refused otherwise.
 		std::string custom;
 		// Weapon level written when `levels` is on, 0..15.
 		int weaponLevel = 15;
 		// Push the result up to Demonware so it survives the session. The
 		// game saves locally on its own schedule either way.
 		bool upload = true;
+
+		// Every field, so a request can be compared with the last one written.
+		bool operator==(const Selection&) const = default;
 	};
 
 	void SetSelection(const Selection& selection);

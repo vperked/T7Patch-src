@@ -1,6 +1,5 @@
 #include "framework.h"
 #include "StatsEditor.h"
-#include "StatsSchema.h"
 #include "ReportLog.h"
 #include "StatsDdl.h"
 
@@ -22,12 +21,13 @@
 // those recipes per frame - a few hundred, under a millisecond budget - and
 // resumes on the next one.
 //
-// A recipe is at most three steps, which is all the walk shapes the game's
-// own code uses can express:
+// A recipe is at most two steps, each one walk in a shape the game's own code
+// uses:
 //
-//   Member(name)              a member of the current struct
-//   LeafIndex(name, index)    an element of a leaf array
-//   ElementMember(index,name) a member of element `index` of a struct array
+//   Member(name)                          a member of the current struct
+//   LeafIndex(name, index)                an element of a leaf array
+//   ElementMember(index, name)            a member of element `index` of a struct array
+//   ElementMemberIndex(index, name, k)    element k of an array member of that element
 namespace
 {
 	using stats_ddl::Cursor;
@@ -64,10 +64,12 @@ namespace
 		return type >= ddl_type::Byte && type <= ddl_type::Int;
 	}
 
+	constexpr int kMaxSteps = 2;
+
 	struct Recipe
 	{
 		std::string path;
-		Step steps[3];
+		Step steps[kMaxSteps];
 		int stepCount = 0;
 	};
 
@@ -126,61 +128,71 @@ namespace
 		job.recipes.push_back(std::move(recipe));
 	}
 
-	// Members of a struct that sits directly under the root.
-	void planStructMembers(Job& job, const DdlMember* members, const DdlStruct& child,
-		const std::string& parentPath, const Step& parentStep)
+	// True when `leaf`, a member of a struct below the root, is one the getter
+	// can read; otherwise false, with the reason tallied on the job.
+	bool plannableLeaf(Job& job, const DdlMember& leaf)
 	{
-		int produced = 0;
+		if (!leaf.name || leaf.type == ddl_type::Pad)
+		{
+			return false;
+		}
+		if (leaf.type == ddl_type::Struct)
+		{
+			++job.skippedDeep;   // another struct below: past what a recipe reaches
+			return false;
+		}
+		if (!readableType(leaf.type))
+		{
+			++job.skippedType;
+			return false;
+		}
+		return true;
+	}
+
+	// The members of `child`, a struct directly under the root member
+	// `parentName`. `element` is -1 when that member is a single struct, or the
+	// element of a struct array, which is reached together with its member -
+	// the shape the game itself uses. `produced` caps the paths one root member
+	// yields at kMaxPerMember.
+	void planStructMembers(Job& job, const DdlMember* members, const DdlStruct& child,
+		const char* parentName, int element, int& produced)
+	{
+		const Step parentStep{ StepKind::Member, parentName, 0 };
+		const std::string parentPath = element < 0
+			? std::string(parentName) : indexed(parentName, element);
+
 		for (int j = 0; j < child.memberCount && produced < kMaxPerMember; ++j)
 		{
 			const DdlMember& leaf = members[child.firstMember + j];
-			if (!leaf.name || leaf.type == ddl_type::Pad)
+			if (!plannableLeaf(job, leaf))
 			{
-				continue;
-			}
-			if (leaf.type == ddl_type::Struct)
-			{
-				++job.skippedDeep;   // another struct below: past three steps
-				continue;
-			}
-			if (!readableType(leaf.type))
-			{
-				++job.skippedType;
 				continue;
 			}
 
 			if (leaf.count <= 1)
 			{
-				const Step steps[2] = { parentStep, Step{ StepKind::Member, leaf.name, 0 } };
+				const Step steps[2] = { parentStep, element < 0
+					? Step{ StepKind::Member, leaf.name, 0 }
+					: Step{ StepKind::ElementMember, leaf.name, element } };
 				addRecipe(job, parentPath + "/" + leaf.name, steps, 2);
 				++produced;
 				continue;
 			}
 			for (int k = 0; k < leaf.count && produced < kMaxPerMember; ++k)
 			{
-				const Step steps[2] = { parentStep,
-					Step{ StepKind::LeafIndex, leaf.name, k } };
+				const Step steps[2] = { parentStep, element < 0
+					? Step{ StepKind::LeafIndex, leaf.name, k }
+					: Step{ StepKind::ElementMemberIndex, leaf.name, element, k } };
 				addRecipe(job, parentPath + "/" + indexed(leaf.name, k), steps, 2);
 				++produced;
 			}
 		}
 	}
 
-	// Trees this build carries a baked schema for.
-	bool hasSchema(stats_ddl::Tree tree)
+	void plan(Job& job, const stats_check::SchemaTables& schema)
 	{
-		stats_check::SchemaTables schema;
-		return stats_ddl::SchemaFor(tree, schema);
-	}
-
-	void plan(Job& job)
-	{
-		// plan() only runs for a tree that hasSchema() accepted.
-		stats_check::SchemaTables schema;
-		stats_ddl::SchemaFor(job.tree, schema);
 		const DdlStruct* structs = schema.structs;
 		const DdlMember* members = schema.members;
-		const int structCount = schema.structCount;
 
 		const DdlStruct& root = structs[0];
 		for (int i = 0; i < root.memberCount; ++i)
@@ -191,89 +203,48 @@ namespace
 				continue;
 			}
 
-			if (member.type != ddl_type::Struct && !readableType(member.type))
-			{
-				++job.skippedType;
-				continue;
-			}
-
-			// Plain scalar.
-			if (member.type != ddl_type::Struct && member.count <= 1)
-			{
-				const Step steps[1] = { Step{ StepKind::Member, member.name, 0 } };
-				addRecipe(job, member.name, steps, 1);
-				continue;
-			}
-
-			// Leaf array.
+			const int limit = member.count < kMaxPerMember ? member.count : kMaxPerMember;
 			if (member.type != ddl_type::Struct)
 			{
-				const int limit = member.count < kMaxPerMember ? member.count : kMaxPerMember;
-				for (int k = 0; k < limit; ++k)
+				if (!readableType(member.type))
 				{
-					const Step steps[1] = { Step{ StepKind::LeafIndex, member.name, k } };
-					addRecipe(job, indexed(member.name, k), steps, 1);
+					++job.skippedType;
+				}
+				else if (member.count <= 1)
+				{
+					// Plain scalar.
+					const Step steps[1] = { Step{ StepKind::Member, member.name, 0 } };
+					addRecipe(job, member.name, steps, 1);
+				}
+				else
+				{
+					// Leaf array.
+					for (int k = 0; k < limit; ++k)
+					{
+						const Step steps[1] = { Step{ StepKind::LeafIndex, member.name, k } };
+						addRecipe(job, indexed(member.name, k), steps, 1);
+					}
 				}
 				continue;
 			}
 
-			if (member.structIndex < 0 || member.structIndex >= structCount)
+			if (member.structIndex < 0 || member.structIndex >= schema.structCount)
 			{
 				continue;
 			}
 			const DdlStruct& child = structs[member.structIndex];
 
-			// A single struct: its members are one step below.
+			int produced = 0;
 			if (member.count <= 1)
 			{
-				planStructMembers(job, members, child, member.name,
-					Step{ StepKind::Member, member.name, 0 });
+				// A single struct: its members are one step below.
+				planStructMembers(job, members, child, member.name, -1, produced);
 				continue;
 			}
-
-			// An array of structs: the element and its member are reached
-			// together, which is the shape the game itself uses.
-			const int limit = member.count < kMaxPerMember ? member.count : kMaxPerMember;
-			int produced = 0;
+			// An array of structs: every element's members.
 			for (int index = 0; index < limit && produced < kMaxPerMember; ++index)
 			{
-				const std::string elementPath = indexed(member.name, index);
-				for (int j = 0; j < child.memberCount && produced < kMaxPerMember; ++j)
-				{
-					const DdlMember& leaf = members[child.firstMember + j];
-					if (!leaf.name || leaf.type == ddl_type::Pad)
-					{
-						continue;
-					}
-					if (leaf.type == ddl_type::Struct)
-					{
-						++job.skippedDeep;
-						continue;
-					}
-					if (!readableType(leaf.type))
-					{
-						++job.skippedType;
-						continue;
-					}
-
-					if (leaf.count <= 1)
-					{
-						const Step steps[2] = {
-							Step{ StepKind::Member, member.name, 0 },
-							Step{ StepKind::ElementMember, leaf.name, index } };
-						addRecipe(job, elementPath + "/" + leaf.name, steps, 2);
-						++produced;
-						continue;
-					}
-					for (int k = 0; k < leaf.count && produced < kMaxPerMember; ++k)
-					{
-						const Step steps[2] = {
-							Step{ StepKind::Member, member.name, 0 },
-							Step{ StepKind::ElementMemberIndex, leaf.name, index, k } };
-						addRecipe(job, elementPath + "/" + indexed(leaf.name, k), steps, 2);
-						++produced;
-					}
-				}
+				planStructMembers(job, members, child, member.name, index, produced);
 			}
 		}
 	}
@@ -281,7 +252,7 @@ namespace
 	// ---- running: a bounded batch per frame ----------------------------
 	bool execute(const Recipe& recipe, void* root, void* context, unsigned int* value)
 	{
-		Cursor cursors[3];
+		Cursor cursors[kMaxSteps];
 		void* parent = root;
 		for (int i = 0; i < recipe.stepCount; ++i)
 		{
@@ -386,7 +357,8 @@ namespace
 
 		// Only a tree with a baked schema can be walked; guessing one (as an earlier
 		// version did for anything that was not multiplayer) reads the wrong paths.
-		if (!hasSchema(slot.tree))
+		stats_check::SchemaTables schema;
+		if (!stats_ddl::SchemaFor(slot.tree, schema))
 		{
 			setReport(slot.tree == stats_ddl::Tree::Auto
 				? "the stats tree was not recognised - nothing dumped"
@@ -394,14 +366,13 @@ namespace
 			return true;
 		}
 
-		const int usedMode = slot.mode;
 		g_job = Job{};
 		g_job.context = slot.context;
 		g_job.root = slot.root;
 		g_job.tree = slot.tree;
-		g_job.mode = usedMode;
+		g_job.mode = slot.mode;
 		g_job.started = GetTickCount64();
-		plan(g_job);
+		plan(g_job, schema);
 
 		if (g_job.recipes.empty())
 		{
@@ -421,14 +392,14 @@ namespace
 			}
 			std::fprintf(file, "# t7patch stats dump %s\n", stamp);
 			std::fprintf(file, "# tree=%s mode=%d paths=%zu\n",
-				stats_ddl::TreeName(g_job.tree), usedMode, g_job.recipes.size());
+				stats_ddl::TreeName(g_job.tree), g_job.mode, g_job.recipes.size());
 			std::fprintf(file, "# edit a line and feed it back through unlock_custom\n");
 			std::fclose(file);
 		}
 
 		char message[160]{};
 		snprintf(message, sizeof(message), "%s tree, mode %d: reading %zu paths",
-			stats_ddl::TreeName(g_job.tree), usedMode, g_job.recipes.size());
+			stats_ddl::TreeName(g_job.tree), g_job.mode, g_job.recipes.size());
 		setReport(message);
 		g_job.active = true;
 		return true;
@@ -487,6 +458,5 @@ namespace stats_editor
 		return g_report.get();
 	}
 }
-
 
 #endif // T7_STATS_DUMP_ENABLED

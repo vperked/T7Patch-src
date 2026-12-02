@@ -17,10 +17,11 @@
 //   named member, then element i    Walk(root, leaf, {Name("demonwareFlags"), Index(i)})
 //   write it                        stats_ddl::WriteUInt(&leaf, context, value)
 //
-// Observed at live RVAs 0x24A9800 (SetUInt) and 0x24A8DC0 (GetUInt) on the
-// September build, and at the February RVAs below through REBASE. The stats
-// root for a session mode comes from the getter the game itself uses for
-// ItemStats, with LiveStats_Core_GetRootDDLState as a fallback.
+// The accessors were observed at live RVAs 0x24A9800 (SetUInt) and 0x24A8DC0
+// (GetUInt) on the September build; StatsDdl.h holds their February RVAs,
+// which REBASE maps. The stats root for a session mode comes from the getter
+// the game itself uses for ItemStats, with LiveStats_Core_GetRootDDLState as a
+// fallback (stats_ddl::FindTree).
 namespace
 {
 	using stats_ddl::Cursor;
@@ -33,39 +34,44 @@ namespace
 	using stats_check::SchemaTables;
 	using stats_check::trimmed;
 
+	// Written by SetSelection on the config thread.
 	SRWLOCK g_selectionLock = SRWLOCK_INIT;
 	stats_unlock::Selection g_selection;
-
-	stats_unlock::Selection selection()
-	{
-		const t7::SharedLock lock(g_selectionLock);
-		return g_selection;
-	}
+	// Raised by SetSelection, so DrainPending - called from a hook on every UI
+	// string - re-reads g_selection only after it changed instead of locking
+	// and copying it (custom string included) on every call.
+	std::atomic<bool> g_selectionChanged{ true };
 
 	std::atomic<bool> g_pending{ false };
 	// Forces the next request to write even if it matches the last one.
 	std::atomic<bool> g_force{ false };
-	// What the last successful write carried out. Touched only by DrainPending
-	// (the game thread), so it needs no lock.
+	// The game thread's copy of the selection, and what the last successful
+	// write carried out. Touched only by DrainPending (the game thread), so
+	// they need no lock.
+	stats_unlock::Selection g_current;
 	bool g_hasWritten = false;
 	stats_unlock::Selection g_lastWritten;
 	stats_ddl::Tree g_lastWrittenTree = stats_ddl::Tree::Auto;
 
-	bool sameRequest(const stats_unlock::Selection& a, const stats_unlock::Selection& b)
+	// The latest selection, re-read only when SetSelection has changed it.
+	const stats_unlock::Selection& currentSelection()
 	{
-		return a.items == b.items && a.levels == b.levels && a.pro == b.pro && a.bits == b.bits &&
-			a.music == b.music && a.upload == b.upload && a.weaponLevel == b.weaponLevel &&
-			a.custom == b.custom;
+		if (g_selectionChanged.exchange(false, std::memory_order_acq_rel))
+		{
+			const t7::SharedLock lock(g_selectionLock);
+			g_current = g_selection;
+		}
+		return g_current;
 	}
+
 	// The stats tree does not exist until the player is actually in a mode, so
-	// a queued write keeps trying rather than failing once.
+	// a queued write keeps trying, once a second, rather than failing once.
 	std::atomic<unsigned> g_attempts{ 0 };
 	std::atomic<unsigned long long> g_nextAttemptTick{ 0 };
 	constexpr unsigned kMaxAttempts = 180;
 	constexpr unsigned long long kRetryIntervalMs = 1000;
-	// The write retries once a second until the stats tree exists; the report
-	// logs only changes, and to disk too because the settings window reads it
-	// back (OutputDebugString is invisible without a debugger attached).
+	// The report logs only changes, and to disk too because the settings window
+	// reads it back (OutputDebugString is invisible without a debugger attached).
 	t7::StatusReport g_report{ "not run yet", "unlocks: " };
 
 	void setReport(const std::string& text)
@@ -92,21 +98,27 @@ namespace
 		return name && stats_ddl::Walk(arrayCursor, out, { Index(index), Name(name) });
 	}
 
-	void* g_alsoWriteTo = nullptr;   // the stable context, when it differs
-
-	bool writeLeaf(void* context, Cursor& leaf, int value)
+	// Where a write lands. The frontend may read a different copy of the tree
+	// than the one the writer gets, so both are written: the live context and
+	// the "stable" one (nullptr when the two are the same buffer).
+	struct WriteTarget
 	{
-		stats_ddl::WriteUInt(leaf.get(), context, value);
-		if (g_alsoWriteTo)
+		void* context = nullptr;
+		void* stable = nullptr;
+	};
+
+	void writeLeaf(const WriteTarget& target, Cursor& leaf, int value)
+	{
+		stats_ddl::WriteUInt(leaf.get(), target.context, value);
+		if (target.stable)
 		{
-			stats_ddl::WriteUInt(leaf.get(), g_alsoWriteTo, value);
+			stats_ddl::WriteUInt(leaf.get(), target.stable, value);
 		}
-		return true;
 	}
 
 	// Writes itemstats[index]/<name>, going through the array cursor the way
 	// the game does.
-	bool writeItemMember(void* context, Cursor& itemArray, int index,
+	bool writeItemMember(const WriteTarget& target, Cursor& itemArray, int index,
 		const char* name, int value)
 	{
 		Cursor leaf;
@@ -114,12 +126,13 @@ namespace
 		{
 			return false;
 		}
-		return writeLeaf(context, leaf, value);
+		writeLeaf(target, leaf, value);
+		return true;
 	}
 
 	// Walks `steps` from `parent`, writing `value` at the end. A wildcard step
 	// repeats until the array runs out, which is also what bounds it.
-	int applyPath(void* context, void* parent, const std::vector<PathStep>& steps,
+	int applyPath(const WriteTarget& target, void* parent, const std::vector<PathStep>& steps,
 		std::size_t position, unsigned int value)
 	{
 		if (position >= steps.size())
@@ -131,7 +144,7 @@ namespace
 		const bool last = position + 1 == steps.size();
 		int writes = 0;
 
-		const auto visit = [&](Cursor& cursor) -> void
+		const auto visit = [&](Cursor& cursor)
 		{
 			if (last)
 			{
@@ -141,12 +154,12 @@ namespace
 				// categories do. Writing only the live context left every
 				// stat edit, rank set, calling card and divinium write showing
 				// the old value in a menu that had read the other copy.
-				writeLeaf(context, cursor, static_cast<int>(value));
+				writeLeaf(target, cursor, static_cast<int>(value));
 				++writes;
 			}
 			else
 			{
-				writes += applyPath(context, cursor.get(), steps, position + 1, value);
+				writes += applyPath(target, cursor.get(), steps, position + 1, value);
 			}
 		};
 
@@ -157,46 +170,52 @@ namespace
 			{
 				visit(cursor);
 			}
-			return writes;
 		}
-
-		if (!step.wildcard)
+		else if (!step.wildcard)
 		{
 			Cursor cursor;
 			if (walkElement(parent, cursor, step.name.c_str(), step.index))
 			{
 				visit(cursor);
 			}
-			return writes;
 		}
-
-		// Wildcard: stop at the first index the tree refuses, capped so a
-		// mis-typed path cannot spin.
-		constexpr int kWildcardCap = 4096;
-		for (int index = 0; index < kWildcardCap; ++index)
+		else
 		{
-			Cursor cursor;
-			if (!walkElement(parent, cursor, step.name.c_str(), index))
+			// Wildcard: stop at the first index the tree refuses, capped so a
+			// mis-typed path cannot spin.
+			constexpr int kWildcardCap = 4096;
+			for (int index = 0; index < kWildcardCap; ++index)
 			{
-				break;
+				Cursor cursor;
+				if (!walkElement(parent, cursor, step.name.c_str(), index))
+				{
+					break;
+				}
+				visit(cursor);
 			}
-			visit(cursor);
 		}
 		return writes;
 	}
 
-	// Applies the user's `path=value` list. Returns how many leaves were
-	// written, names the first entry that did not parse, and counts the entries
-	// that parsed but wrote nothing (a path the tree refused), so "0 custom
-	// writes" can be told apart from "no custom entries".
-	int applyCustom(void* context, void* root, const std::string& spec,
-		stats_ddl::Tree tree, std::string& firstBadEntry,
-		std::string& firstEmptyEntry, int& emptyEntries)
+	// What applyCustom made of the user's `path=value` list: how many leaves
+	// were written, the first entry that did not parse, and the entries that
+	// parsed but wrote nothing (a path the tree refused), so "0 custom writes"
+	// can be told apart from "no custom entries".
+	struct CustomOutcome
 	{
+		int writes = 0;
+		std::string firstBadEntry;
+		std::string firstEmptyEntry;
+		int emptyEntries = 0;
+	};
+
+	CustomOutcome applyCustom(const WriteTarget& target, void* root, const std::string& spec,
+		stats_ddl::Tree tree)
+	{
+		CustomOutcome outcome;
 		SchemaTables schema;
 		// Auto has no schema to check against, so its entries pass unchecked.
 		const bool checked = stats_ddl::SchemaFor(tree, schema);
-		int writes = 0;
 		std::size_t start = 0;
 		while (start <= spec.size())
 		{
@@ -209,34 +228,33 @@ namespace
 				continue;
 			}
 
+			// Only the first refused entry is named in the report.
+			const auto reject = [&](const std::string& reason)
+			{
+				if (outcome.firstBadEntry.empty())
+				{
+					outcome.firstBadEntry = entry + reason;
+				}
+			};
+
 			const auto equals = entry.find('=');
 			if (equals == std::string::npos)
 			{
-				if (firstBadEntry.empty())
-				{
-					firstBadEntry = entry;
-				}
+				reject("");
 				continue;
 			}
 
-			const std::string pathText = entry.substr(0, equals);
 			unsigned int value = 0;
 			if (!stats_check::ParseValue(entry.substr(equals + 1), value))
 			{
-				if (firstBadEntry.empty())
-				{
-					firstBadEntry = entry + " (value is not a number 0..4294967295)";
-				}
+				reject(" (value is not a number 0..4294967295)");
 				continue;
 			}
 
 			std::vector<PathStep> steps;
-			if (!stats_check::ParsePath(pathText, steps))
+			if (!stats_check::ParsePath(entry.substr(0, equals), steps))
 			{
-				if (firstBadEntry.empty())
-				{
-					firstBadEntry = entry + " (path does not parse)";
-				}
+				reject(" (path does not parse)");
 				continue;
 			}
 			// Resolved against the schema before the tree is touched, so a bad
@@ -248,38 +266,34 @@ namespace
 				const DdlMember* member = stats_check::ResolveSteps(schema, steps, why);
 				if (!member)
 				{
-					if (firstBadEntry.empty())
-					{
-						firstBadEntry = entry + " (" + why + ")";
-					}
+					reject(std::string(" (") + why + ")");
 					continue;
 				}
 				if (!stats_check::ValueFits(*member, value))
 				{
-					if (firstBadEntry.empty())
-					{
-						char note[64]{};
-						snprintf(note, sizeof(note), " (over %u, the member's maximum)",
-							member->max);
-						firstBadEntry = entry + note;
-					}
+					char note[64]{};
+					snprintf(note, sizeof(note), " (over %u, the member's maximum)", member->max);
+					reject(note);
 					continue;
 				}
 			}
 
-			const int entryWrites = applyPath(context, root, steps, 0, value);
+			const int entryWrites = applyPath(target, root, steps, 0, value);
 			if (entryWrites == 0)
 			{
-				++emptyEntries;
-				if (firstEmptyEntry.empty())
-					firstEmptyEntry = entry;
+				++outcome.emptyEntries;
+				if (outcome.firstEmptyEntry.empty())
+				{
+					outcome.firstEmptyEntry = entry;
+				}
 			}
-			writes += entryWrites;
+			outcome.writes += entryWrites;
 		}
-		return writes;
+		return outcome;
 	}
 
-	// Proves the API shape before 256 writes go through it.
+	// Proves the API shape before 256 writes go through it. Writes the live
+	// context only.
 	bool verifyRoundTrip(void* context, Cursor& itemArray)
 	{
 		Cursor leaf;
@@ -303,13 +317,6 @@ namespace
 			return false;
 		}
 		return true;
-	}
-
-	// The frontend may read a different copy of the tree than the one the
-	// writer gets, so both are written: the live context and the "stable" one.
-	void* stableContextFor(int mode)
-	{
-		return LiveStats_Core_GetStableDDLContext(CONTROLLER_INDEX_0, mode);
 	}
 
 	// What one attempt achieved. Only Retry is worth trying again: the tree is
@@ -347,18 +354,16 @@ namespace
 		void* const context = slot.context;
 		void* const root = slot.root;
 		const int mode = slot.mode;
-		const char* const rootSource = slot.rootSource;
 		const stats_ddl::Tree tree = slot.tree;
 
-		bool wantItemArray = chosen.items || chosen.levels || chosen.pro;
-
-		void* stable = stableContextFor(mode);
-		if (stable == context)
+		WriteTarget target{ context,
+			LiveStats_Core_GetStableDDLContext(CONTROLLER_INDEX_0, mode) };
+		if (target.stable == context)
 		{
-			stable = nullptr;
+			target.stable = nullptr;
 		}
-		g_alsoWriteTo = stable;
 
+		bool wantItemArray = chosen.items || chosen.levels || chosen.pro;
 		Cursor itemArray;
 		if (wantItemArray && !walkMember(root, itemArray, stats_paths::itemStats))
 		{
@@ -367,7 +372,7 @@ namespace
 				char message[160]{};
 				snprintf(message, sizeof(message),
 					"the stats tree (%s, mode %d) has no %s member - nothing written",
-					rootSource, mode, stats_paths::itemStats);
+					slot.rootSource, mode, stats_paths::itemStats);
 				setReport(message);
 				return Attempt::Retry;
 			}
@@ -383,28 +388,28 @@ namespace
 			return Attempt::Retry;
 		}
 
+		// The weapon level clamped to what the game allows, with XP scaled to
+		// it so the two agree.
+		const int level = std::clamp(chosen.weaponLevel, 0, kItemMaxLevel);
+		const int xp = level >= kItemMaxLevel ? kItemMaxXp : (kItemMaxXp / kItemMaxLevel) * level;
+
 		int items = 0;
 		int levels = 0;
 		int pros = 0;
 		for (int index = 0; wantItemArray && index < kItemStatsCount; ++index)
 		{
 			if (chosen.items &&
-				writeItemMember(context, itemArray, index, stats_paths::itemPurchased, 1))
+				writeItemMember(target, itemArray, index, stats_paths::itemPurchased, 1))
 			{
 				++items;
 			}
 			if (chosen.levels)
 			{
-				const int level = chosen.weaponLevel < 0 ? 0
-					: (chosen.weaponLevel > kItemMaxLevel ? kItemMaxLevel : chosen.weaponLevel);
-				if (writeItemMember(context, itemArray, index, stats_paths::itemLevel, level))
+				if (writeItemMember(target, itemArray, index, stats_paths::itemLevel, level))
 				{
 					++levels;
 				}
-				// XP scaled to the level, so the two agree.
-				const int xp = level >= kItemMaxLevel
-					? kItemMaxXp : (kItemMaxXp / kItemMaxLevel) * level;
-				writeItemMember(context, itemArray, index, stats_paths::itemXp, xp);
+				writeItemMember(target, itemArray, index, stats_paths::itemXp, xp);
 			}
 
 			// isproversionunlocked is an array inside the element, so the path
@@ -415,7 +420,7 @@ namespace
 				if (stats_ddl::Walk(itemArray.get(), leaf,
 					{ Index(index), Name(stats_paths::itemProUnlocked), Index(pro) }))
 				{
-					writeLeaf(context, leaf, 1);
+					writeLeaf(target, leaf, 1);
 					++pros;
 				}
 			}
@@ -428,47 +433,43 @@ namespace
 			Cursor leaf;
 			if (chosen.bits && walkElement(root, leaf, stats_paths::unlocks, index))
 			{
-				writeLeaf(context, leaf, 0xFF);
+				writeLeaf(target, leaf, 0xFF);
 				++bits;
 			}
 			if (chosen.music && walkElement(root, leaf, stats_paths::musicUnlocks, index))
 			{
-				writeLeaf(context, leaf, 1);
+				writeLeaf(target, leaf, 1);
 			}
 		}
 
-		std::string badEntry;
-		std::string emptyEntry;
-		int emptyEntries = 0;
-		const int customWrites = chosen.custom.empty()
-			? 0 : applyCustom(context, root, chosen.custom, tree, badEntry, emptyEntry,
-				emptyEntries);
+		const CustomOutcome custom = chosen.custom.empty()
+			? CustomOutcome{} : applyCustom(target, root, chosen.custom, tree);
 
 		char message[512]{};
 		char emptyNote[160]{};
-		if (emptyEntries > 0)
+		if (custom.emptyEntries > 0)
 		{
 			snprintf(emptyNote, sizeof(emptyNote), ". %d custom entr%s wrote nothing (the tree refused the path), first: %s",
-				emptyEntries, emptyEntries == 1 ? "y" : "ies", emptyEntry.c_str());
+				custom.emptyEntries, custom.emptyEntries == 1 ? "y" : "ies",
+				custom.firstEmptyEntry.c_str());
 		}
 		snprintf(message, sizeof(message),
 			"%s mode %d (%s tree): %d purchased, %d at level %d, %d pro flags, %d unlock bytes, "
 			"%d custom writes%s%s%s%s",
-			rootSource, mode, stats_ddl::TreeName(tree), items, levels, chosen.weaponLevel, pros, bits, customWrites,
-			stable ? " (both contexts)" : "",
-			badEntry.empty() ? "" : ". Rejected: ",
-			badEntry.empty() ? "" : badEntry.c_str(),
+			slot.rootSource, mode, stats_ddl::TreeName(tree), items, levels, chosen.weaponLevel,
+			pros, bits, custom.writes,
+			target.stable ? " (both contexts)" : "",
+			custom.firstBadEntry.empty() ? "" : ". Rejected: ",
+			custom.firstBadEntry.c_str(),
 			emptyNote);
-		const bool wrote = items > 0 || levels > 0 || pros > 0 || bits > 0 || customWrites > 0;
+		const bool wrote = items > 0 || levels > 0 || pros > 0 || bits > 0 || custom.writes > 0;
 
 		// Make it stick: without this the tree is only changed in memory and
 		// the next sync from Demonware puts the old values back.
 		if (wrote && chosen.upload)
 		{
 			LiveStorage_UploadStatsForController(CONTROLLER_INDEX_0);
-			std::string uploaded(message);
-			uploaded += " Uploaded to Demonware.";
-			setReport(uploaded);
+			setReport(std::string(message) + " Uploaded to Demonware.");
 			return Attempt::Wrote;
 		}
 
@@ -483,6 +484,7 @@ namespace stats_unlock
 	{
 		const t7::ExclusiveLock lock(g_selectionLock);
 		g_selection = chosen;
+		g_selectionChanged.store(true, std::memory_order_release);
 	}
 
 	void Request(bool force)
@@ -505,7 +507,7 @@ namespace stats_unlock
 			return;
 		}
 
-		const Selection chosen = selection();
+		const Selection& chosen = currentSelection();
 		const stats_ddl::Tree want = stats_ddl::TargetTree().load();
 		if (g_force.load(std::memory_order_acquire))
 		{
@@ -516,7 +518,7 @@ namespace stats_unlock
 		// request identical to the last write is not repeated: that would write and
 		// upload again for every unrelated setting change. Anything different, or a
 		// fresh "unlock profile", writes again - and a skip says so.
-		if (g_hasWritten && g_lastWrittenTree == want && sameRequest(chosen, g_lastWritten))
+		if (g_hasWritten && g_lastWrittenTree == want && chosen == g_lastWritten)
 		{
 			g_pending.store(false, std::memory_order_release);
 			setReport("nothing new to write: these settings were already written this session "

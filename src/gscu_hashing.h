@@ -3,8 +3,8 @@
 #include <cstdint>
 
 // Hashes used by the game's GSC/CSC script VM. The constexpr versions let
-// call sites compare against compile-time constants (CONST32/CONST64); the
-// runtime versions are the same algorithm, so the two can never drift apart.
+// call sites compare against compile-time constants (CONST32); the runtime
+// versions are the same algorithm, so the two can never drift apart.
 
 constexpr char char_to_lower(const char c)
 {
@@ -52,11 +52,4 @@ struct canon_const
 	static constexpr std::uint32_t value = NUM;
 };
 
-template <std::uint64_t NUM>
-struct notify_const
-{
-	static constexpr std::uint64_t value = NUM;
-};
-
 #define CONST32(x) canon_const<const_canon_hash(x)>::value
-#define CONST64(x) notify_const<const_notify_hash(x)>::value

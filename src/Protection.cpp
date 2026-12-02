@@ -14,41 +14,40 @@ bool Protection::IsUnlockAllEnabled = UNLOCK_ALL_DEFAULT;
 int Protection::UnlockAllKey = UNLOCK_ALL_DEFAULT_KEY;
 int Protection::SpoofGumCount = SPOOF_GUM_COUNT;
 int Protection::SpoofItemCount = SPOOF_ITEM_COUNT;
-__int64 Protection::PrivatePassword[3] = { 0, 0 };
+__int64 Protection::PrivatePassword[3] = {};
 char Protection::CustomName[16] = { 0 };
 Protection::PacketInspector Protection::handle_packet_callbacks[256] = {};
 __int64 Protection::Old_lobbymsgprints = 0;
 __int64 Protection::CachedRetnAddy = 0;
-__int64 Protection::CachedXUID = 0;
 // Must be resolved eagerly: Protection::ExceptHook resumes threads through this
 // pointer, and it used to be left NULL (turning every handled fault into a
 // second, fatal access violation at address 0).
 tZwContinue Protection::ZwContinue = reinterpret_cast<tZwContinue>(
 	GetProcAddress(GetModuleHandleA("ntdll.dll"), "ZwContinue"));
-tI_stricmp Protection::I_stricmp = NULL;
+tI_stricmp Protection::I_stricmp = nullptr;
 // Substituted for NULL localisation strings in the Lua crash fixes below.
 static char EmptyLocalizedText[4] = {};
 char* Protection::UILocalizeDefaultText = EmptyLocalizedText;
-tLobbyMsgRW_PackageInt Protection::LobbyMsgRW_PackageInt = NULL;
-tLobbyMsgRW_PackageUChar Protection::LobbyMsgRW_PackageUChar = NULL;
-tLobbyMsgRW_PackageString Protection::LobbyMsgRW_PackageString = NULL;
-tLobbyMsgRW_PackageXuid Protection::LobbyMsgRW_PackageXuid = NULL;
-tLobbyMsgRW_PackageBool Protection::LobbyMsgRW_PackageBool = NULL;
-tLobbyMsgRW_PackageUInt Protection::LobbyMsgRW_PackageUInt = NULL;
-tLobbyMsgRW_PackageShort Protection::LobbyMsgRW_PackageShort = NULL;
-tLobbyMsgRW_PackageUInt64 Protection::LobbyMsgRW_PackageUInt64 = NULL;
-tLobbyMsgRW_PackageArrayStart Protection::LobbyMsgRW_PackageArrayStart = NULL;
-tLobbyMsgRW_PackageElement Protection::LobbyMsgRW_PackageElement = NULL;
-tLobbyMsgRW_PackageGlob Protection::LobbyMsgRW_PackageGlob = NULL;
-tMsgMutableClientInfo_Package Protection::MsgMutableClientInfo_Package = NULL;
-tdwInstantHandleLobbyMessage Protection::dwInstantHandleLobbyMessage = NULL;
-tLobbyMsgRW_PackageFloat Protection::LobbyMsgRW_PackageFloat = NULL;
-tMSG_ReadData Protection::MSG_ReadData = NULL;
-tLobbyMsgRW_PrepReadData Protection::LobbyMsgRW_PrepReadData = NULL;
-tLobbySession_GetControllingLobbySession Protection::LobbySession_GetControllingLobbySession = NULL;
-tLobbySession_GetSession Protection::LobbySession_GetSession = NULL;
-tLobbySession_GetClientByClientNum Protection::LobbySession_GetClientByClientNum = NULL;
-tCbuf_AddText Protection::Cbuf_AddText = NULL;
+tLobbyMsgRW_PackageInt Protection::LobbyMsgRW_PackageInt = nullptr;
+tLobbyMsgRW_PackageUChar Protection::LobbyMsgRW_PackageUChar = nullptr;
+tLobbyMsgRW_PackageString Protection::LobbyMsgRW_PackageString = nullptr;
+tLobbyMsgRW_PackageXuid Protection::LobbyMsgRW_PackageXuid = nullptr;
+tLobbyMsgRW_PackageBool Protection::LobbyMsgRW_PackageBool = nullptr;
+tLobbyMsgRW_PackageUInt Protection::LobbyMsgRW_PackageUInt = nullptr;
+tLobbyMsgRW_PackageShort Protection::LobbyMsgRW_PackageShort = nullptr;
+tLobbyMsgRW_PackageUInt64 Protection::LobbyMsgRW_PackageUInt64 = nullptr;
+tLobbyMsgRW_PackageArrayStart Protection::LobbyMsgRW_PackageArrayStart = nullptr;
+tLobbyMsgRW_PackageElement Protection::LobbyMsgRW_PackageElement = nullptr;
+tLobbyMsgRW_PackageGlob Protection::LobbyMsgRW_PackageGlob = nullptr;
+tMsgMutableClientInfo_Package Protection::MsgMutableClientInfo_Package = nullptr;
+tdwInstantHandleLobbyMessage Protection::dwInstantHandleLobbyMessage = nullptr;
+tLobbyMsgRW_PackageFloat Protection::LobbyMsgRW_PackageFloat = nullptr;
+tMSG_ReadData Protection::MSG_ReadData = nullptr;
+tLobbyMsgRW_PrepReadData Protection::LobbyMsgRW_PrepReadData = nullptr;
+tLobbySession_GetControllingLobbySession Protection::LobbySession_GetControllingLobbySession = nullptr;
+tLobbySession_GetSession Protection::LobbySession_GetSession = nullptr;
+tLobbySession_GetClientByClientNum Protection::LobbySession_GetClientByClientNum = nullptr;
+tCbuf_AddText Protection::Cbuf_AddText = nullptr;
 
 EXPORT void SetFriendsOnly(bool isFriendsOnly)
 {
@@ -74,8 +73,8 @@ EXPORT void SetUnlockAllKey(int virtualKey)
 // Clamped to the byte the game stores these quantities in.
 EXPORT void SetSpoofCounts(int gumCount, int itemCount)
 {
-	Protection::SpoofGumCount = gumCount < 0 ? 0 : (gumCount > 255 ? 255 : gumCount);
-	Protection::SpoofItemCount = itemCount < 0 ? 0 : (itemCount > 255 ? 255 : itemCount);
+	Protection::SpoofGumCount = std::clamp(gumCount, 0, 255);
+	Protection::SpoofItemCount = std::clamp(itemCount, 0, 255);
 }
 
 EXPORT void SetPlayerName(const char* name)
@@ -126,28 +125,25 @@ bool Protection::ReadP2PPacket(uintptr_t thisptr, void* pub_dest, unsigned int c
 
 	const bool result = original(thisptr, pub_dest, cub_dest, cub_msg_size, steam_id_remote, n_channel);
 
-	if (result && pub_dest && cub_msg_size && *cub_msg_size > 5) {
+	if (!result || !pub_dest || !cub_msg_size || *cub_msg_size <= 5)
+	{
+		return result;
+	}
 
-		char* data = reinterpret_cast<char*>(pub_dest);
-
-		auto game_im = data[5];
-
-		if (game_im == 104) // info request
-		{
-			if (Protection::IsFriendsOnly && (!steam_id_remote || !Protection::IsFriendByXUIDUncached(*steam_id_remote))) {
-				return false;
-			}
-		}
-
-		if (game_im == 102) // join request
-		{
-			return false;
-		}
-
-		if (game_im == 101 || game_im == 109) // cbuf
+	switch (static_cast<const char*>(pub_dest)[5]) // game instant-message type
+	{
+	case 101: // cbuf
+	case 109: // cbuf
+	case 102: // join request
+		return false;
+	case 104: // info request
+		if (IsFriendsOnly && (!steam_id_remote || !IsFriendByXUIDUncached(*steam_id_remote)))
 		{
 			return false;
 		}
+		break;
+	default:
+		break;
 	}
 
 	return result;
@@ -455,17 +451,15 @@ void Protection::SetNetworkPassword(__int64 pass)
 
 bool Protection::IsBadReadPtr(void* p)
 {
-	MEMORY_BASIC_INFORMATION mbi{};
-	if (::VirtualQuery(p, &mbi, sizeof(mbi)))
-	{
-		DWORD mask = (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
-		bool b = !(mbi.Protect & mask);
-		// check the page is not a guard page
-		if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) b = true;
+	constexpr DWORD Readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+		PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
 
-		return b;
+	MEMORY_BASIC_INFORMATION mbi{};
+	if (!::VirtualQuery(p, &mbi, sizeof(mbi)))
+	{
+		return true;
 	}
-	return true;
+	return !(mbi.Protect & Readable) || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
 }
 
 std::unordered_map<__int64, std::unordered_map<int, __int64>> Protection::SteamHAPIHooks;
@@ -482,11 +476,7 @@ void Protection::SwapSteamAPIPointer(__int64 hLibrary, int vPointerIndex, void* 
 		return;
 	}
 	SteamHAPIHooks[hLibrary][vPointerIndex] = *slot;
-
-	DWORD oldProtection = 0;
-	VirtualProtect(slot, sizeof(*slot), PAGE_EXECUTE_READWRITE, &oldProtection);
-	*reinterpret_cast<void**>(slot) = CallFuncReplace;
-	VirtualProtect(slot, sizeof(*slot), oldProtection, &oldProtection);
+	t7::patch_value(reinterpret_cast<std::uintptr_t>(slot), CallFuncReplace);
 }
 
 void Protection::RestoreSteamAPIPointer(__int64 hLibrary, int vPointerIndex)
@@ -498,10 +488,7 @@ void Protection::RestoreSteamAPIPointer(__int64 hLibrary, int vPointerIndex)
 	}
 
 	INT64* const slot = *(INT64**)*(INT64*)hLibrary + vPointerIndex;
-	DWORD oldProtection = 0;
-	VirtualProtect(slot, sizeof(*slot), PAGE_EXECUTE_READWRITE, &oldProtection);
-	*slot = original;
-	VirtualProtect(slot, sizeof(*slot), oldProtection, &oldProtection);
+	t7::patch_value(reinterpret_cast<std::uintptr_t>(slot), original);
 }
 
 // Called on every hooked Steam call, so this must not insert into the maps.
@@ -781,11 +768,46 @@ namespace
 		}
 	};
 
+	// A background thread that runs until its stop event is signalled.
+	struct worker_thread
+	{
+		HANDLE thread = nullptr;
+		HANDLE stop_event = nullptr;
+
+		void start(LPTHREAD_START_ROUTINE routine)
+		{
+			if (thread)
+			{
+				return;
+			}
+			stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+			thread = CreateThread(nullptr, 0, routine, nullptr, 0, nullptr);
+		}
+
+		void stop()
+		{
+			if (!thread)
+			{
+				return;
+			}
+			SetEvent(stop_event);
+			WaitForSingleObject(thread, 5000);
+			CloseHandle(thread);
+			CloseHandle(stop_event);
+			thread = nullptr;
+			stop_event = nullptr;
+		}
+
+		// Sleeps up to `ms`; false once the thread has been asked to stop.
+		bool wait(DWORD ms) const
+		{
+			return WaitForSingleObject(stop_event, ms) == WAIT_TIMEOUT;
+		}
+	};
+
 	patch_config user_config;
-	HANDLE config_thread = nullptr;
-	HANDLE config_thread_stop = nullptr;
-	HANDLE hotkey_thread = nullptr;
-	HANDLE hotkey_thread_stop = nullptr;
+	worker_thread config_worker;
+	worker_thread hotkey_worker;
 	// user_config is touched by the config watcher and by the hotkey watcher
 	// (which rewrites the file when the toggle flips), so every read, write and
 	// save of it is serialised.
@@ -896,7 +918,7 @@ namespace
 
 		// Wake once a second to keep the Arxan bypass alive and pick up config
 		// edits, until Unload() signals the stop event.
-		while (WaitForSingleObject(config_thread_stop, 1000) == WAIT_TIMEOUT)
+		while (config_worker.wait(1000))
 		{
 			arxan_bypass::maintain();
 			const std::lock_guard<std::mutex> lock(config_mutex);
@@ -943,7 +965,7 @@ namespace
 
 		// 50 ms is short enough that a normal keypress is never missed and the
 		// thread still sleeps ~99% of the time.
-		while (WaitForSingleObject(hotkey_thread_stop, 50) == WAIT_TIMEOUT)
+		while (hotkey_worker.wait(50))
 		{
 			const int key = Protection::UnlockAllKey;
 			if (key <= 0)
@@ -963,32 +985,6 @@ namespace
 		return 0;
 	}
 
-	void start_hotkey_thread()
-	{
-		if (hotkey_thread)
-		{
-			return;
-		}
-
-		hotkey_thread_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		hotkey_thread = CreateThread(nullptr, 0, HotkeyThread, nullptr, 0, nullptr);
-	}
-
-	void stop_hotkey_thread()
-	{
-		if (!hotkey_thread)
-		{
-			return;
-		}
-
-		SetEvent(hotkey_thread_stop);
-		WaitForSingleObject(hotkey_thread, 5000);
-		CloseHandle(hotkey_thread);
-		CloseHandle(hotkey_thread_stop);
-		hotkey_thread = nullptr;
-		hotkey_thread_stop = nullptr;
-	}
-
 	void load_settings_initial()
 	{
 		const std::lock_guard<std::mutex> lock(config_mutex);
@@ -1001,32 +997,6 @@ namespace
 			user_config.loadfrom(PATCH_CONFIG_LOCATION);
 		}
 		apply_settings();
-	}
-
-	void start_config_thread()
-	{
-		if (config_thread)
-		{
-			return;
-		}
-
-		config_thread_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		config_thread = CreateThread(nullptr, 0, MainThread, nullptr, 0, nullptr);
-	}
-
-	void stop_config_thread()
-	{
-		if (!config_thread)
-		{
-			return;
-		}
-
-		SetEvent(config_thread_stop);
-		WaitForSingleObject(config_thread, 5000);
-		CloseHandle(config_thread);
-		CloseHandle(config_thread_stop);
-		config_thread = nullptr;
-		config_thread_stop = nullptr;
 	}
 }
 
@@ -1154,22 +1124,22 @@ void Protection::install()
 	T7_BIND(Cbuf_AddText);
 #undef T7_BIND
 
-	if (!IsBadReadPtr((VOID*)s_playerData_ptr) && *(INT64*)s_playerData_ptr)
-	{
-		CachedXUID = **(__int64**)s_playerData_ptr;
-	}
-
 	SetNetworkPassword(0);
 
 	if (*CustomName)
 	{
-		memcpy((void*)REBASE(0x15E84638), CustomName, strlen(CustomName) + 1);
-		memcpy((void*)PTR_Name1, CustomName, strlen(CustomName) + 1);
-		memcpy((void*)PTR_Name2, CustomName, strlen(CustomName) + 1);
-		if (!IsBadReadPtr((VOID*)s_playerData_ptr) && *(INT64*)s_playerData_ptr)
+		const std::size_t nameSize = strlen(CustomName) + 1;
+		memcpy((void*)REBASE(0x15E84638), CustomName, nameSize);
+		memcpy((void*)PTR_Name1, CustomName, nameSize);
+		memcpy((void*)PTR_Name2, CustomName, nameSize);
+		if (!IsBadReadPtr((VOID*)s_playerData_ptr))
 		{
-			memset((void*)(*(INT64*)s_playerData_ptr + 0x8), 0, 16);
-			memcpy((void*)(*(INT64*)s_playerData_ptr + 0x8), CustomName, strlen(CustomName) + 1);
+			if (const INT64 playerData = *(INT64*)s_playerData_ptr)
+			{
+				char* const name = reinterpret_cast<char*>(playerData + 0x8);
+				memset(name, 0, sizeof(CustomName));
+				memcpy(name, CustomName, nameSize);
+			}
 		}
 	}
 
@@ -1222,20 +1192,19 @@ void Protection::install()
 	Dvar_SetFromStringByName("maxvoicepacketsperframe", "0", true);
 
 	load_settings_initial();
-	start_config_thread();
-	start_hotkey_thread();
+	config_worker.start(MainThread);
+	hotkey_worker.start(HotkeyThread);
 }
 
 void Protection::stop_background_tasks()
 {
-	stop_hotkey_thread();
-	stop_config_thread();
+	hotkey_worker.stop();
+	config_worker.stop();
 }
 
 void Protection::uninstall()
 {
-	stop_hotkey_thread();
-	stop_config_thread();
+	stop_background_tasks();
 	*(__int64*)PTR_lobbymsgprints = Protection::Old_lobbymsgprints;
 	SetNetworkPassword(0);
 	if (old_IsProcessorFeaturePresent)
@@ -1590,9 +1559,9 @@ int Protection::MSG_LobbyStateGame_Package_Inspect(char* __this, char* lobbyMsg)
 			&& LobbyMsgRW_PackageBool(lobbyMsg, STR(movieskipped), (char*)_this + 29204);
 	}
 
-	__int32 lobbyMode = _this[5];
-
-	if (!lobbyMode)
+	switch (_this[5]) // lobby mode
+	{
+	case 0:
 	{
 		LobbyMsgRW_PackageArrayStart(lobbyMsg, STR(clientlist));
 		int index = 0;
@@ -1634,12 +1603,10 @@ int Protection::MSG_LobbyStateGame_Package_Inspect(char* __this, char* lobbyMsg)
 			// bad packet
 			return 5;
 		}
-
-		goto PackageOK;
+		return 0;
 	}
 
-	lobbyMode--;
-	if (!lobbyMode)
+	case 1:
 	{
 		packageOK = packageOK && LobbyMsgRW_PackageInt(lobbyMsg, STR(votecount), (__int32*)(_this + 5397));
 		LobbyMsgRW_PackageArrayStart(lobbyMsg, STR(votes));
@@ -1668,17 +1635,10 @@ int Protection::MSG_LobbyStateGame_Package_Inspect(char* __this, char* lobbyMsg)
 			// BoF attempt
 			return 20 + 5;
 		}
-
-		goto PackageOK;
+		return 0;
 	}
 
-	lobbyMode--;
-	if (!lobbyMode)
-	{
-		goto PackageOK;
-	}
-
-	if (lobbyMode == 1)
+	case 3:
 	{
 		packageOK = packageOK
 			&& LobbyMsgRW_PackageInt(lobbyMsg, STR(compstate), _this + 5396)
@@ -1690,9 +1650,8 @@ int Protection::MSG_LobbyStateGame_Package_Inspect(char* __this, char* lobbyMsg)
 			return 10;
 		}
 
-
-		__int32 numVotes = _this[5397];
-		if (_this[5397] > 216)
+		const __int32 numVotes = _this[5397];
+		if (numVotes > 216)
 		{
 			return 20 + 7;
 		}
@@ -1706,82 +1665,74 @@ int Protection::MSG_LobbyStateGame_Package_Inspect(char* __this, char* lobbyMsg)
 		{
 			return r;
 		}
-
-		goto PackageOK;
+		return 0;
 	}
 
-PackageOK:
-
-	return 0;
+	default: // mode 2 and unknown modes carry nothing more to check
+		return 0;
+	}
 }
 
 bool Protection::CheckPendingInfoRequests(__int64 XUID, msg_t* _msg)
 {
+	// Parse a copy so the caller's read cursor is untouched.
 	msg_t cpyMsg;
 	memcpy(&cpyMsg, _msg, sizeof(msg_t));
 
-	unsigned int size = cpyMsg.cursize - cpyMsg.readcount;
-	if (size < 2048u)
+	const unsigned int size = cpyMsg.cursize - cpyMsg.readcount;
+	if (size >= 2048u)
 	{
-		char data[2048]{};
-		MSG_ReadData(&cpyMsg, data, size);
-
-		if (!cpyMsg.overflowed)
-		{
-			LobbyMsg lobby_msg{};
-			if (!LobbyMsgRW_PrepReadData(&lobby_msg, data, size))
-			{
-				return false; // not a lobby message; let the game handle it
-			}
-
-			if (lobby_msg.msgType == MESSAGE_TYPE_INFO_RESPONSE)
-			{
-				Msg_InfoResponse response{};
-				__int32 result = MSG_InfoResponseSafe(&response, &lobby_msg);
-				if (result)
-				{
-					return true;
-				}
-
-				dwInstantHandleLobbyMessage(XUID, 0, (char*)_msg);
-				return true;
-			}
-			else
-			{
-				if (!XUID || XUID == **(__int64**)s_playerData_ptr)
-				{
-					return false; // local sender
-				}
-
-				INT64 expectedMask = 0x110000000000000;
-				INT64 andMask = 0xFFFF00000000000;
-
-				if (Protection::IsFriendsOnly)
-				{
-					if ((andMask & XUID) != expectedMask)
-					{
-						return false; // server or splitscreen
-					}
-
-					if (IsFriendByXUIDUncached(XUID))
-					{
-						return false; // they are a friend! lets respond
-					}
-
-					// not a friend, dont respond
-					return true;
-				}
-			}
-		}
+		return false;
 	}
 
-	return false;
+	char data[2048]{};
+	MSG_ReadData(&cpyMsg, data, size);
+	if (cpyMsg.overflowed)
+	{
+		return false;
+	}
+
+	LobbyMsg lobby_msg{};
+	if (!LobbyMsgRW_PrepReadData(&lobby_msg, data, size))
+	{
+		return false; // not a lobby message; let the game handle it
+	}
+
+	if (lobby_msg.msgType == MESSAGE_TYPE_INFO_RESPONSE)
+	{
+		// A malformed response is swallowed; a well-formed one is handed on.
+		Msg_InfoResponse response{};
+		if (!MSG_InfoResponseSafe(&response, &lobby_msg))
+		{
+			dwInstantHandleLobbyMessage(XUID, 0, (char*)_msg);
+		}
+		return true;
+	}
+
+	if (!XUID || XUID == **(__int64**)s_playerData_ptr)
+	{
+		return false; // local sender
+	}
+
+	if (!IsFriendsOnly)
+	{
+		return false;
+	}
+
+	constexpr INT64 userXuidMask = 0xFFFF00000000000;
+	constexpr INT64 userXuidBits = 0x110000000000000;
+	if ((XUID & userXuidMask) != userXuidBits)
+	{
+		return false; // server or splitscreen
+	}
+
+	// Friends get a response; anyone else is ignored.
+	return !IsFriendByXUIDUncached(XUID);
 }
 
 int Protection::MSG_InfoResponseSafe(Msg_InfoResponse* infoResponse, LobbyMsg* lm)
 {
-	bool packIsOK = true;
-	packIsOK = LobbyMsgRW_PackageUInt(lm, "nonce", (unsigned __int32*)&infoResponse->nonce)
+	bool packIsOK = LobbyMsgRW_PackageUInt(lm, "nonce", (unsigned __int32*)&infoResponse->nonce)
 		&& LobbyMsgRW_PackageInt(lm, "uiscreen", &infoResponse->uiScreen)
 		&& LobbyMsgRW_PackageUChar(lm, "nattype", &infoResponse->natType);
 
@@ -1791,7 +1742,6 @@ int Protection::MSG_InfoResponseSafe(Msg_InfoResponse* infoResponse, LobbyMsg* l
 	}
 
 	LobbyMsgRW_PackageArrayStart(lm, "lobbies");
-
 
 	bool hasNextElement = LobbyMsgRW_PackageElement(lm, true);
 	bool hasNextElement2 = false;

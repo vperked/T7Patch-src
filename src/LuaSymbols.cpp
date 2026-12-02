@@ -178,16 +178,23 @@ namespace lua_symbols
 			return true;
 		}
 
-		void LoadSymbolDatabase(const std::filesystem::path& path,
-			SymbolMap& symbols, std::unordered_set<std::uint64_t>& ambiguousKeys)
+		// Opens a symbol database, refusing a missing, empty or oversized file.
+		bool OpenDatabase(const std::filesystem::path& path, std::ifstream& database)
 		{
 			std::error_code error;
 			const auto fileSize = std::filesystem::file_size(path, error);
 			if (error || fileSize == 0 || fileSize > MaximumDatabaseFileSize)
-				return;
+				return false;
 
-			std::ifstream database(path, std::ios::binary);
-			if (!database)
+			database.open(path, std::ios::binary);
+			return static_cast<bool>(database);
+		}
+
+		void LoadSymbolDatabase(const std::filesystem::path& path,
+			SymbolMap& symbols, std::unordered_set<std::uint64_t>& ambiguousKeys)
+		{
+			std::ifstream database;
+			if (!OpenDatabase(path, database))
 				return;
 
 			std::string line;
@@ -271,14 +278,8 @@ namespace lua_symbols
 			if (gameDirectory.empty())
 				return databases;
 
-			const auto databasePath = gameDirectory / StockSymbolDatabaseName;
-			std::error_code error;
-			const auto fileSize = std::filesystem::file_size(databasePath, error);
-			if (error || fileSize == 0 || fileSize > MaximumDatabaseFileSize)
-				return databases;
-
-			std::ifstream database(databasePath, std::ios::binary);
-			if (!database)
+			std::ifstream database;
+			if (!OpenDatabase(gameDirectory / StockSymbolDatabaseName, database))
 				return databases;
 
 			std::unordered_set<std::uint32_t> ambiguousHashes;
@@ -598,37 +599,43 @@ namespace lua_symbols
 				std::uint64_t key = 0;
 				const auto parsed = ParseFramePrefix(line, prefixStart, prefixEnd, key);
 				const auto symbol = parsed ? symbols.find(key) : symbols.end();
-				const auto functionHash = static_cast<std::uint32_t>(key >> 32);
-				const auto instructionIndex = static_cast<std::uint32_t>(key);
 				const auto stockSymbol = parsed && symbol == symbols.end() ?
-					stockSymbols.find(functionHash) : stockSymbols.end();
-				if (symbol == symbols.end() && stockSymbol == stockSymbols.end())
+					stockSymbols.find(static_cast<std::uint32_t>(key >> 32)) : stockSymbols.end();
+
+				// Swaps the "hash:instruction:" prefix for "source:location:".
+				const auto appendResolved = [&](const std::string& source,
+					std::string_view locationPrefix, std::uint32_t location,
+					const std::string& functionName)
 				{
-					rewritten.append(line);
+					char digits[16];
+					const auto digitsEnd = std::to_chars(digits, digits + sizeof(digits),
+						location).ptr;
+
+					rewritten.append(line.substr(0, prefixStart));
+					rewritten.append(source);
+					rewritten.push_back(':');
+					rewritten.append(locationPrefix);
+					rewritten.append(digits, digitsEnd);
+					rewritten.push_back(':');
+					AppendFrameRemainder(rewritten, line.substr(prefixEnd), functionName);
+					++resolvedFrames;
+				};
+
+				if (symbol != symbols.end())
+				{
+					appendResolved(symbol->second.source, "", symbol->second.sourceLine,
+						symbol->second.functionName);
 				}
-				else if (symbol == symbols.end())
+				else if (stockSymbol != stockSymbols.end())
 				{
 					// Only the stock database knew this function: file and the
 					// instruction index (its line table is not available).
-					rewritten.append(line.substr(0, prefixStart));
-					rewritten.append(stockSymbol->second.source);
-					rewritten.append(":pc");
-					rewritten.append(std::to_string(instructionIndex));
-					rewritten.push_back(':');
-					AppendFrameRemainder(rewritten, line.substr(prefixEnd),
-						stockSymbol->second.functionName);
-					++resolvedFrames;
+					appendResolved(stockSymbol->second.source, "pc",
+						static_cast<std::uint32_t>(key), stockSymbol->second.functionName);
 				}
 				else
 				{
-					rewritten.append(line.substr(0, prefixStart));
-					rewritten.append(symbol->second.source);
-					rewritten.push_back(':');
-					rewritten.append(std::to_string(symbol->second.sourceLine));
-					rewritten.push_back(':');
-					AppendFrameRemainder(rewritten, line.substr(prefixEnd),
-						symbol->second.functionName);
-					++resolvedFrames;
+					rewritten.append(line);
 				}
 
 				if (newline == std::string_view::npos)
@@ -642,32 +649,51 @@ namespace lua_symbols
 			return rewritten;
 		}
 
+		std::uintptr_t ReadStackTop(const std::int64_t* luaState)
+		{
+			return static_cast<std::uintptr_t>(luaState[LuaStateTopOffset / 8]);
+		}
+
+		void WriteStackTop(std::int64_t* luaState, std::uintptr_t top)
+		{
+			luaState[LuaStateTopOffset / 8] = static_cast<std::int64_t>(top);
+		}
+
+		// The stack top, when the stack holds at least one object and is not
+		// implausibly deep.
+		bool ReadCheckedStackTop(const std::int64_t* luaState, std::uintptr_t& top)
+		{
+			top = ReadStackTop(luaState);
+			const auto base = static_cast<std::uintptr_t>(luaState[LuaStateBaseOffset / 8]);
+			return top >= base + HksObjectSize && top - base <= MaximumStackTraceSize;
+		}
+
 		bool ReplaceTopErrorObject(std::int64_t* luaState,
 			const std::string& rewritten)
 		{
 			if (!luaState || rewritten.empty() || rewritten.size() > MaximumStackTraceSize)
 				return false;
 
-			const auto top = static_cast<std::uintptr_t>(luaState[LuaStateTopOffset / 8]);
-			const auto base = static_cast<std::uintptr_t>(luaState[LuaStateBaseOffset / 8]);
-			if (top < base + HksObjectSize || top - base > MaximumStackTraceSize)
+			std::uintptr_t top = 0;
+			if (!ReadCheckedStackTop(luaState, top))
 				return false;
 
 			const auto pushString = reinterpret_cast<LuaPushLString>(
 				REBASE(LuaPushLStringRva));
 			pushString(luaState, rewritten.data(), rewritten.size());
 
-			const auto newTop = static_cast<std::uintptr_t>(
-				luaState[LuaStateTopOffset / 8]);
-			if (newTop != top + HksObjectSize)
+			// The push must have added exactly one object; anything else is
+			// undone. Otherwise the new string replaces the old error object
+			// and the top goes back to where it was.
+			if (ReadStackTop(luaState) != top + HksObjectSize)
 			{
-				luaState[LuaStateTopOffset / 8] = static_cast<std::int64_t>(top);
+				WriteStackTop(luaState, top);
 				return false;
 			}
 
 			memcpy(reinterpret_cast<void*>(top - HksObjectSize),
 				reinterpret_cast<const void*>(top), HksObjectSize);
-			luaState[LuaStateTopOffset / 8] = static_cast<std::int64_t>(top);
+			WriteStackTop(luaState, top);
 			return true;
 		}
 
@@ -676,9 +702,8 @@ namespace lua_symbols
 			if (!luaState)
 				return;
 
-			const auto top = static_cast<std::uintptr_t>(luaState[LuaStateTopOffset / 8]);
-			const auto base = static_cast<std::uintptr_t>(luaState[LuaStateBaseOffset / 8]);
-			if (top < base + HksObjectSize || top - base > MaximumStackTraceSize)
+			std::uintptr_t top = 0;
+			if (!ReadCheckedStackTop(luaState, top))
 				return;
 
 			const auto objectToString = reinterpret_cast<HksObjectToString>(

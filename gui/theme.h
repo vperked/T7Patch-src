@@ -43,29 +43,23 @@ namespace theme
 	// dark ground, distinct enough to pick out at a glance.
 	inline constexpr Rgb danger{ 0xE0, 0x5A, 0x4F };
 
-	// Kept for compatibility with older call sites.
-	inline constexpr Rgb card = surface;
-	inline constexpr Rgb cardEdge = line;
-
-	// Rounded rectangle as a path, so corners come out anti-aliased.
-	inline Gdiplus::GraphicsPath* roundedPath(const Gdiplus::RectF& bounds, float radius)
+	// Adds a rounded rectangle to `path`, so corners come out anti-aliased.
+	inline void addRounded(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& bounds, float radius)
 	{
-		auto* path = new Gdiplus::GraphicsPath();
-		const float diameter = radius * 2.0f;
 		if (radius <= 0.0f)
 		{
-			path->AddRectangle(bounds);
-			path->CloseFigure();
-			return path;
+			path.AddRectangle(bounds);
+			path.CloseFigure();
+			return;
 		}
 
-		path->AddArc(bounds.X, bounds.Y, diameter, diameter, 180.0f, 90.0f);
-		path->AddArc(bounds.GetRight() - diameter, bounds.Y, diameter, diameter, 270.0f, 90.0f);
-		path->AddArc(bounds.GetRight() - diameter, bounds.GetBottom() - diameter,
+		const float diameter = radius * 2.0f;
+		path.AddArc(bounds.X, bounds.Y, diameter, diameter, 180.0f, 90.0f);
+		path.AddArc(bounds.GetRight() - diameter, bounds.Y, diameter, diameter, 270.0f, 90.0f);
+		path.AddArc(bounds.GetRight() - diameter, bounds.GetBottom() - diameter,
 			diameter, diameter, 0.0f, 90.0f);
-		path->AddArc(bounds.X, bounds.GetBottom() - diameter, diameter, diameter, 90.0f, 90.0f);
-		path->CloseFigure();
-		return path;
+		path.AddArc(bounds.X, bounds.GetBottom() - diameter, diameter, diameter, 90.0f, 90.0f);
+		path.CloseFigure();
 	}
 
 	inline Gdiplus::RectF toRectF(const RECT& r, float inset = 0.0f)
@@ -80,10 +74,10 @@ namespace theme
 	inline void fillRounded(Gdiplus::Graphics& graphics, const Gdiplus::RectF& bounds,
 		float radius, const Gdiplus::Color& colour)
 	{
-		Gdiplus::GraphicsPath* path = roundedPath(bounds, radius);
+		Gdiplus::GraphicsPath path;
+		addRounded(path, bounds, radius);
 		Gdiplus::SolidBrush brush(colour);
-		graphics.FillPath(&brush, path);
-		delete path;
+		graphics.FillPath(&brush, &path);
 	}
 
 	inline void strokeRounded(Gdiplus::Graphics& graphics, const Gdiplus::RectF& bounds,
@@ -92,9 +86,9 @@ namespace theme
 		// Half-pixel inset keeps a 1px stroke crisp instead of straddling pixels.
 		Gdiplus::RectF inset(bounds.X + width / 2.0f, bounds.Y + width / 2.0f,
 			bounds.Width - width, bounds.Height - width);
-		Gdiplus::GraphicsPath* path = roundedPath(inset, radius);
+		Gdiplus::GraphicsPath path;
+		addRounded(path, inset, radius);
 		Gdiplus::Pen pen(colour, width);
-		graphics.DrawPath(&pen, path);
-		delete path;
+		graphics.DrawPath(&pen, &path);
 	}
 }

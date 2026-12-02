@@ -1,7 +1,7 @@
 #pragma once
 
-// The baked schema, for IdentifyTree's campaign signature and for the path
-// checks in StatsUnlock.cpp. Included here rather than per file so every
+// The baked schema, for IdentifyTree's campaign signature and for SchemaFor
+// (the path checks and the dump). Included here rather than per file so every
 // translation unit compiles the same T7_HAVE_CP_SCHEMA: the inline functions
 // below are guarded on it, and a file that reached them without the schema
 // gave them a second, campaign-blind definition.
@@ -34,14 +34,15 @@
 //
 // An enum-indexed array can still be indexed by number through the game's
 // DDL_MoveToIndex (RVA 0x14279C0, which only checks index < length), so Walk()
-// uses that for them. Both predicates and the move were read from the running
-// September 2026 game, and the +0x3C values from the loaded mp/zm/cp assets.
+// uses that for them.
 //
 // Walk() below makes one call per component and checks the kind against the
-// same predicate first, so a path that does not match the tree fails with
-// `false` instead of taking the game down. The predicate and the walk were
-// read from the running September 2026 game; both sit below the build's code
-// shift (GameBuild.h), so the February RVAs are the same.
+// same predicates first, so a path that does not match the tree fails with
+// `false` instead of taking the game down. The predicates, the move and the
+// walk were read from the running September 2026 game, and the +0x3C values
+// from the loaded mp/zm/cp assets. The predicates and the move sit below the
+// build's code shift (GameBuild.h), so their February RVAs are the same; the
+// walk and the accessors sit above it, and REBASE applies the shift.
 
 #include "framework.h"
 #include "StatsPathCheck.h"

@@ -167,12 +167,8 @@ namespace stats_check
 		step.name = trimmed(body.substr(0, open));
 		const std::string inner = trimmed(body.substr(open + 1, close - open - 1));
 		step.indexed = true;
-		if (inner == "*")
-		{
-			step.wildcard = true;
-			return !step.name.empty();
-		}
-		if (!ParseIndex(inner, step.index))
+		step.wildcard = inner == "*";
+		if (!step.wildcard && !ParseIndex(inner, step.index))
 		{
 			return false;
 		}

@@ -6,7 +6,6 @@
 #include "StatsEditor.h"
 #include "ReliableAckFix.h"
 
-const char zbr_window_text[] = ZBR_WINDOW_TEXT;
 #if defined(_MSC_VER)
 void* pOriginalGSFailure = nullptr;
 #endif
@@ -50,12 +49,9 @@ namespace hooks {
 		__int64 hkLiveInventory_GetItemQuantity(ControllerIndex_t controllerIndex, int itemId) {
 
 			if (Protection::IsUnlockAllEnabled) {
-				// Source: /gamedata/loot/zmlootitems.csv
-				if (itemId >= 1000000010 && itemId < 1000000200) {
-					return Protection::SpoofGumCount;
-				} else {
-					return Protection::SpoofItemCount;
-				}
+				// Gobblegum ids, from /gamedata/loot/zmlootitems.csv.
+				const bool isGum = itemId >= 1000000010 && itemId < 1000000200;
+				return isGum ? Protection::SpoofGumCount : Protection::SpoofItemCount;
 			}
 
 			return LiveInventory_GetItemQuantity(controllerIndex, itemId);
@@ -84,22 +80,16 @@ namespace hooks {
 		bool hkLiveEntitlements_IsEntitlementActiveForController(ControllerIndex_t controllerIndex, int incentiveId) {
 
 			if (Protection::IsUnlockAllEnabled) {
-
 				// Invalid / Duplicates
 				if (incentiveId == 29 || incentiveId == 30 || incentiveId == 34) {
 					return false;
 				}
-
-				#if SPOOF_SKIP_CWL
-
-					if (incentiveId == 21 || incentiveId == 22 || incentiveId == 23) {
-						return false;
-					}
-
-				#endif
-
+#if SPOOF_SKIP_CWL
+				if (incentiveId == 21 || incentiveId == 22 || incentiveId == 23) {
+					return false;
+				}
+#endif
 				return true;
-
 			}
 
 			return LiveEntitlements_IsEntitlementActiveForController(controllerIndex, incentiveId);
@@ -174,15 +164,11 @@ namespace hooks {
 
 		float hkflsomeWeirdCharacterIndex(__int64 a1, int a2, int a3) {
 
-			__int64 v3; // r9
-
-			v3 = *(DWORD64*)(a1 + 24ll * a2 + 56);
-			if (v3) {
+			// The original dereferences this slot unchecked.
+			if (*(DWORD64*)(a1 + 24ll * a2 + 56)) {
 				return flsomeWeirdCharacterIndex(a1, a2, a3);
 			}
-
 			return -1.0f;
-
 		}
 
 		bool hkCL_ConnectionlessCMD(int clientNum, netadr_t* from, msg_t* msg) {
@@ -195,14 +181,14 @@ namespace hooks {
 				return 1;
 			auto v8 = *v7;
 			auto argv = *(CHAR***)&v7[2 * v8 + 34];
-			if (!argv)
+			if (!argv || !*argv)
 				return 1;
-			auto message = *argv;
+			const char* message = *argv;
 
-			// From v2.04
-			auto mode = Com_SessionMode_GetModeName();
-
-			if (message && mode && (!Protection::I_stricmp(message, "requeststats") || !Protection::I_stricmp(message, "requeststats\n")) && !Protection::I_stricmp(mode, "CP"))
+			// From v2.04: campaign co-op needs requeststats.
+			const char* mode = Com_SessionMode_GetModeName();
+			if (mode && !Protection::I_stricmp(mode, "CP") &&
+				(!Protection::I_stricmp(message, "requeststats") || !Protection::I_stricmp(message, "requeststats\n")))
 			{
 				return CL_ConnectionlessCMD(clientNum, from, msg);
 			}
@@ -216,20 +202,20 @@ namespace hooks {
 			// way, but that is unverified, and a cap on a handler that does not
 			// need one would silently drop long legitimate output.
 			constexpr std::uint32_t maxErrorPacketSize = 1024;
-			if (message && msg && msg->cursize > maxErrorPacketSize &&
+			if (msg && msg->cursize > maxErrorPacketSize &&
 				!Protection::I_stricmp(message, "error"))
 			{
 				return 1;
 			}
 
 			// Filter packets, only allow legit packets through, block the rest
-			if (message && contains_string(legit_packets, message)) {
+			if (contains_string(legit_packets, message)) {
 				return CL_ConnectionlessCMD(clientNum, from, msg);
 			}
 
 			return 1;
 		}
-		
+
 		const char* __fastcall hkCL_GetConfigString(std::int32_t configStringIndex)
 		{
 
@@ -278,52 +264,31 @@ namespace hooks {
 				translatedString = "";
 			}
 
-			if (strlen(translatedString) > 4095)
+			const std::size_t length = strlen(translatedString);
+			if (length >= sizeof(input) || !finalString)
 			{
-				return 0;
+				return nullptr;
 			}
+			std::memcpy(input, translatedString, length + 1);
 
-			if (!finalString)
+			// `^B<binding>^` is replaced with a button icon. One that is never
+			// closed, or whose name is 64 bytes or more, is defused instead.
+			for (std::size_t i = 0; i + 1 < length; i++)
 			{
-				return 0;
-			}
-
-			t7::copy_string(input, translatedString);
-			const int max = static_cast<int>(strlen(input));
-
-			for (int i = 0; i < max; i++)
-			{
-				if (input[i] != '^' || (i + 1) >= max)
+				if (input[i] != '^' || input[i + 1] != 'B')
 				{
 					continue;
 				}
-				if (input[i + 1] != 'B')
+				const char* name = input + i + 2;
+				const auto* close = static_cast<const char*>(std::memchr(name, '^', length - (i + 2)));
+				if (close && close - name < 0x40)
 				{
-					continue;
-				}
-				bool b_found = false;
-				int j = i + 2;
-				int count = 0;
-				for (; j < max; j++, count++)
-				{
-					if (input[j] == '^')
-					{
-						b_found = true;
-						if (count >= 0x40)
-						{
-							b_found = false;
-						}
-						break;
-					}
-				}
-				if (!b_found)
-				{
-					input[i] = '.';
-					i++;
+					i = close - input;
 				}
 				else
 				{
-					i = j;
+					input[i] = '.';
+					i++;
 				}
 			}
 
@@ -380,44 +345,31 @@ namespace hooks {
 			}
 
 			char input[kInputCapacity];
-			t7::copy_string(input, source);
-			const int max = static_cast<int>(strlen(input));
+			const std::size_t length = t7::copy_string(input, source);
 
-			bool b_replace = false;
-			for (int i = 0; i < max; i++)
+			// An unclosed `$(` is defused, and the string is then shown as-is.
+			bool defused = false;
+			for (std::size_t i = 0; i + 1 < length; i++)
 			{
-				if (input[i] != '$' || (i + 1) >= max)
+				if (input[i] != '$' || input[i + 1] != '(')
 				{
 					continue;
 				}
-				if (input[i + 1] != '(')
+				const auto* close = static_cast<const char*>(std::memchr(input + i + 2, ')', length - (i + 2)));
+				if (close)
 				{
-					continue;
+					i = close - input;
 				}
-				bool b_found = false;
-				int j = i + 2;
-				for (; j < max; j++)
+				else
 				{
-					if (input[j] == ')')
-					{
-						b_found = true;
-						break;
-					}
-				}
-				if (!b_found)
-				{
-					b_replace = true;
+					defused = true;
 					input[i] = '.';
 					input[i + 1] = '.';
 					i++;
 				}
-				else
-				{
-					i = j;
-				}
 			}
 
-			if (b_replace)
+			if (defused)
 			{
 				t7::copy_string(dest, destSize, input);
 				return true;
@@ -428,49 +380,45 @@ namespace hooks {
 
 		const char* hkLobbyTypes_GetMsgTypeName(__int32 index)
 		{
-			if (index < -1)
+			if (index < -1 || index > MESSAGE_TYPE_DEMO_STATE)
 			{
 				return "invalid";
 			}
-
-			if (index > MESSAGE_TYPE_DEMO_STATE)
-			{
-				return "invalid";
-			}
-
 			return LobbyTypes_GetMsgTypeName(index);
 		}
 
 		__int64 hkSys_VerifyPacketChecksum(const char* payload, __int32 payloadLen)
 		{
-			if (payloadLen >= 2)
+			// The last two bytes are the body's checksum XORed with the network
+			// password, so packets from peers on another password are rejected.
+			if (payloadLen < 2)
 			{
-				auto newLen = payloadLen - 2;
-				auto checksum = (unsigned __int16)Protection::PrivatePassword[1] ^ Sys_Checksum((unsigned __int8*)payload, payloadLen - 2);
-				if (*(unsigned __int16*)(newLen + payload) == (unsigned __int16)checksum)
-				{
-					return newLen;
-				}
-				else
-				{
-					// check if the last time we updated the private password was within the past second
-					if (GetTickCount64() <= static_cast<ULONGLONG>(Protection::PrivatePassword[2]) + 1500)
-					{
-						checksum = checksum ^ (unsigned __int16)Protection::PrivatePassword[1] ^ (unsigned __int16)Protection::PrivatePassword[0];
-						if (*(unsigned __int16*)(newLen + payload) == (unsigned __int16)checksum)
-						{
-							return newLen;
-						}
-					}
-				}
+				return -1;
+			}
+
+			const __int32 bodyLen = payloadLen - 2;
+			const auto received = *reinterpret_cast<const unsigned __int16*>(payload + bodyLen);
+			const auto checksum = static_cast<unsigned __int16>(Sys_Checksum((unsigned __int8*)payload, bodyLen));
+			const auto current = static_cast<unsigned __int16>(Protection::PrivatePassword[1]);
+			const auto previous = static_cast<unsigned __int16>(Protection::PrivatePassword[0]);
+
+			if (received == (checksum ^ current))
+			{
+				return bodyLen;
+			}
+
+			// For 1.5 s after a password change, packets still in flight under
+			// the previous password are accepted too.
+			if (GetTickCount64() <= static_cast<ULONGLONG>(Protection::PrivatePassword[2]) + 1500 &&
+				received == (checksum ^ previous))
+			{
+				return bodyLen;
 			}
 			return -1;
 		}
 
 		unsigned __int16 hkSys_ChecksumCopy(const char* desta, const char* srca, __int32 length) {
-			auto val = Sys_ChecksumCopy(desta, srca, length);
-			val ^= (unsigned __int16)Protection::PrivatePassword[1];
-			return val;
+			return Sys_ChecksumCopy(desta, srca, length) ^ static_cast<unsigned __int16>(Protection::PrivatePassword[1]);
 		}
 
 #if defined(_MSC_VER)
@@ -482,12 +430,11 @@ namespace hooks {
 
 		const char* hkCOD_GetBuildTitle()
 		{
-			return zbr_window_text;
+			return ZBR_WINDOW_TEXT;
 		}
 
-		void hkLiveSteam_InitServer() 
+		void hkLiveSteam_InitServer()
 		{
-			return;
 		}
 
 		bool hkLive_SystemInfo(int controllerIndex, int infoType, char* outputString, const int outputLen)
@@ -514,53 +461,48 @@ namespace hooks {
 			MSG_InitReadOnly(&msg, message, messageSize);
 			MSG_BeginReading(&msg);
 
-			bool is_valid_packet = true;
 			BYTE packetType = 0;
-
 			if (MSG_ReadByte(&msg) == '1')
 			{
 				packetType = MSG_ReadByte(&msg);
 			}
 
-			char* msgData = *(char**)(message + 8);
-			__int32 msgSize = *(__int32*)(message + 0x1C);
-			__int32 msgRead = *(__int32*)(message + 0x24);
-
-			// check packet for the following cases:
-			if (packetType == 0x65 || packetType == 0x6D) // cbuf
+			switch (packetType)
 			{
-				is_valid_packet = false;
-			}
-			else if (packetType == 0x66) // is a joinRequest
-			{		
-				if ((msgSize - msgRead) != 0x64) // has a bad message size which leads to error message
-				{
-					is_valid_packet = false;
-				}
-
-				char* packetData = msgData + msgRead;
-				if (is_valid_packet && !*(__int32*)packetData) // msg_type_join_request which leads to crash
-				{
-					is_valid_packet = false;
-				}
-			}
-
-			if (is_valid_packet && (packetType == 0x68) && Protection::CheckPendingInfoRequests(senderXuid, (msg_t*)message))
-			{
+			case 0x65: // cbuf
+			case 0x6D: // cbuf
 				return 0;
-			}
 
-			if (is_valid_packet)
+			case 0x66: // join request
 			{
-				if (const auto size{ msg.cursize - msg.readcount }; size < 2048u)
+				const char* msgData = *(char**)(message + 8);
+				const __int32 msgSize = *(__int32*)(message + 0x1C);
+				const __int32 msgRead = *(__int32*)(message + 0x24);
+				// A wrong size leads to an error message; a zero msg_type_join_request to a crash.
+				if (msgSize - msgRead != 0x64 || !*(const __int32*)(msgData + msgRead))
 				{
-					char data[2048] = { 0 };
-					MSG_ReadData(&msg, data, size);
-					return LobbyMsg_HandleIM(0, senderXuid, data, size);
+					return 0;
 				}
-				
+				break;
 			}
 
+			case 0x68: // info request
+				if (Protection::CheckPendingInfoRequests(senderXuid, (msg_t*)message))
+				{
+					return 0;
+				}
+				break;
+
+			default:
+				break;
+			}
+
+			if (const auto size{ msg.cursize - msg.readcount }; size < 2048u)
+			{
+				char data[2048] = { 0 };
+				MSG_ReadData(&msg, data, size);
+				return LobbyMsg_HandleIM(0, senderXuid, data, size);
+			}
 			return 0;
 		}
 
@@ -592,18 +534,25 @@ namespace hooks {
 			return LivePresence_Serialize(a1, a2);
 		}
 
+		// With a network password set, every lobby message carries two prefix
+		// bytes derived from it; messages without the right prefix are dropped.
+		using LobbyMsgWriteByte_t = void(__fastcall*)(__int64 lobbyMsg, unsigned char value);
+		using LobbyMsgReadByte_t = unsigned char(__fastcall*)(__int64 lobbyMsg);
+
 		bool hkLobbyMsgRW_PrepWriteMsg(__int64 lobbyMsg, __int64 data, int length, int msgType)
 		{
-			if (LobbyMsgRW_PrepWriteMsg(lobbyMsg, data, length, msgType))
+			if (!LobbyMsgRW_PrepWriteMsg(lobbyMsg, data, length, msgType))
 			{
-				if (ZBR_PREFIX_BYTE)
-				{
-					((void(__fastcall*)(__int64, unsigned char))PTR_MSG_WriteByte)(lobbyMsg, ZBR_PREFIX_BYTE);
-					((void(__fastcall*)(__int64, unsigned char))PTR_MSG_WriteByte)(lobbyMsg, ZBR_PREFIX_BYTE2);
-				}
-				return true;
+				return false;
 			}
-			return false;
+
+			if (ZBR_PREFIX_BYTE)
+			{
+				const auto writeByte = reinterpret_cast<LobbyMsgWriteByte_t>(PTR_MSG_WriteByte);
+				writeByte(lobbyMsg, ZBR_PREFIX_BYTE);
+				writeByte(lobbyMsg, ZBR_PREFIX_BYTE2);
+			}
+			return true;
 		}
 
 		bool hkLobbyMsgRW_PrepReadMsg(__int64 lm)
@@ -618,8 +567,9 @@ namespace hooks {
 				return true;
 			}
 
-			const auto prefix1 = ((unsigned char(__fastcall*)(__int64))PTR_MSG_ReadByte)(lm);
-			const auto prefix2 = ((unsigned char(__fastcall*)(__int64))PTR_MSG_ReadByte)(lm);
+			const auto readByte = reinterpret_cast<LobbyMsgReadByte_t>(PTR_MSG_ReadByte);
+			const auto prefix1 = readByte(lm);
+			const auto prefix2 = readByte(lm);
 			return prefix1 == ZBR_PREFIX_BYTE && prefix2 == ZBR_PREFIX_BYTE2;
 		}
 
@@ -644,26 +594,26 @@ namespace hooks {
 
 		bool hkLobbyMsgRW_PackageUInt(LobbyMsg* lobbyMsg, const char* key, unsigned __int32* val)
 		{
-			bool result = LobbyMsgRW_PackageUInt(lobbyMsg, key, val);
-			if (result && IsLobbyTypeKey(key) && *val > static_cast<unsigned __int32>(LOBBY_TYPE_LAST))
+			if (!LobbyMsgRW_PackageUInt(lobbyMsg, key, val))
 			{
 				return false;
 			}
-			if (result && (!Protection::I_stricmp(key, "datamask")))
+			if (IsLobbyTypeKey(key))
+			{
+				return *val <= static_cast<unsigned __int32>(LOBBY_TYPE_LAST);
+			}
+			if (!Protection::I_stricmp(key, "datamask"))
 			{
 				if (*val == 0)
 				{
 					return false;
 				}
-				__int32 state = *(__int32*)REBASE(0x1686E874);
-				state = state << 28 >> 28;
-				if (state)
-				{
-					return result;
-				}
-				return !(*val & 512);
+				// Low 4 bits of this state word (sign-extended); while it is
+				// zero, a datamask with bit 9 set is refused.
+				const __int32 state = *(__int32*)REBASE(0x1686E874) << 28 >> 28;
+				return state || !(*val & 512);
 			}
-			return result;
+			return true;
 		}
 
 		bool hkLobbyMsgRW_PackageUChar(LobbyMsg* lobbyMsg, const char* key, unsigned char* val)

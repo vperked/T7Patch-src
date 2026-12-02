@@ -14,13 +14,14 @@
 #include "config.h"
 #include "inject.h"
 #include "theme.h"
+#include "update.h"
+#include "util.h"
 #include "StatNames.h"
 #include "StatNamesCp.h"
 #include "version.h"   // written by build.ps1
 
 #include <shellapi.h>
 #include <windowsx.h>
-#include <winhttp.h>
 
 // Declared only for newer SDK targets; handled when the OS sends it and
 // ignored otherwise.
@@ -28,6 +29,7 @@
 #define WM_DPICHANGED 0x02E0
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +41,10 @@
 
 namespace
 {
+	using util::narrow;
+	using util::Stopwatch;
+	using util::widen;
+
 	// The version comes from build\version.h, which build.ps1 writes from
 	// ZBR_VERSION_FULL in src/framework.h, so it cannot fall behind the release
 	// and make the update check report an update that is not there.
@@ -90,13 +96,18 @@ namespace
 	// The game's own progression caps, shown in the hint and enforced on Apply.
 	constexpr unsigned long long kMaxRank = 55;
 	constexpr unsigned long long kMaxPrestige = 10;
+
+	// What the patch assumes when t7patch.conf does not say.
+	constexpr const char* kDefaultPlayerName = "Unknown Soldier";
+	constexpr int kDefaultHotkey = 0x79;   // F10
+
 	constexpr UINT WM_INJECT_DONE = WM_APP + 1;
 	constexpr UINT WM_UPDATE_DONE = WM_APP + 2;
 	constexpr UINT WM_INSTALL_DONE = WM_APP + 3;
 
 	// Which stats tree the editor is pointed at. The patch has a statsmode
 	// key with the same three choices, written on Apply so the value lands
-	// in the tree whose names you were reading.
+	// in the tree whose names you were reading. Indexes kStatsTrees.
 	enum class StatsTree
 	{
 		Zombies,
@@ -104,8 +115,45 @@ namespace
 		Campaign,
 	};
 
-	constexpr int kStatsTreeCount = 3;
+	// Level and prestige. Both are ordinary playerstatslist entries, but
+	// nobody would find them: prestige is stored as `plevel`, not under any
+	// name containing the word. Indices differ per tree. hasprestiged does
+	// not exist in the zombies tree (-1 = skip).
+	struct RankStats
+	{
+		int rank;
+		int prestige;
+		int rankXp;
+		int hasPrestiged;
+	};
 
+	// Everything that differs between the three stats trees.
+	struct StatsTreeInfo
+	{
+		const wchar_t* label;
+		const char* mode;            // the statsmode value the patch understands
+		const char* const* names;    // playerstatslist names in index order
+		int nameCount;
+		RankStats rank;
+	};
+
+	constexpr StatsTreeInfo kStatsTrees[] = {
+		{ L"Zombies", "zm", kZmStatNames, static_cast<int>(std::size(kZmStatNames)),
+			RankStats{ 23, 18, 2, -1 } },
+		{ L"Multiplayer", "mp", kMpStatNames, static_cast<int>(std::size(kMpStatNames)),
+			RankStats{ 641, 637, 642, 129 } },
+		{ L"Campaign", "cp", kCpStatNames, static_cast<int>(std::size(kCpStatNames)),
+			RankStats{ 303, 300, 304, 89 } },
+	};
+
+	constexpr int kStatsTreeCount = static_cast<int>(std::size(kStatsTrees));
+
+	const StatsTreeInfo& treeInfo(StatsTree tree)
+	{
+		return kStatsTrees[static_cast<int>(tree)];
+	}
+
+	// In tab-strip order; IdTabSetup..IdTabMaps follow the same order.
 	enum class Tab
 	{
 		Setup,
@@ -113,6 +161,8 @@ namespace
 		Stats,
 		Maps,
 	};
+
+	constexpr int kTabCount = 4;
 
 	enum WidgetId
 	{
@@ -152,6 +202,12 @@ namespace
 	// Map picker rows and the six per-map stats, on the Maps tab.
 	constexpr int kMapRowBase = 2000;
 	constexpr int kMapStatRowBase = 3000;
+
+	// True when `id` is one of the `count` row widgets numbered from `base`.
+	bool isRow(int id, int base, int count)
+	{
+		return id >= base && id < base + count;
+	}
 
 	enum class WidgetKind
 	{
@@ -217,28 +273,51 @@ namespace
 		SYSTEMTIME at{};
 	};
 
-	// Wall-clock for one action. QueryPerformanceCounter rather than
-	// GetTickCount: a config write is often under a millisecond.
-	struct Stopwatch
+	// ---------------------------------------------------------------------
+	// Per-map zombies stats
+	//
+	// playerstatsbymap[map]/stats[stat]/statvalue, where both indices come
+	// from the zombies DDL's own enums (maps_e and mapsstats_e, read out of
+	// the live asset). The list below is those enums in order - the index IS
+	// the position, so do not reorder either array.
+	//
+	// The friendly names are what players call the maps and are what the
+	// window shows; the raw zm_ names tie each row to its maps_e entry.
+	// ---------------------------------------------------------------------
+	struct ZmMap
 	{
-		LARGE_INTEGER start{};
-
-		Stopwatch() { QueryPerformanceCounter(&start); }
-
-		unsigned ms() const
-		{
-			LARGE_INTEGER now{}, frequency{};
-			QueryPerformanceCounter(&now);
-			QueryPerformanceFrequency(&frequency);
-			if (frequency.QuadPart <= 0)
-			{
-				return 0;
-			}
-			const long long ticks = now.QuadPart - start.QuadPart;
-			return ticks <= 0 ? 0u : static_cast<unsigned>(
-				(ticks * 1000) / frequency.QuadPart);
-		}
+		const char* id;
+		const wchar_t* name;
 	};
+
+	constexpr ZmMap kZmMaps[] = {
+		{ "zm_zod",        L"Shadows of Evil" },
+		{ "zm_factory",    L"The Giant" },
+		{ "zm_castle",     L"Der Eisendrache" },
+		{ "zm_island",     L"Zetsubou No Shima" },
+		{ "zm_stalingrad", L"Gorod Krovi" },
+		{ "zm_genesis",    L"Revelations" },
+		{ "zm_asylum",     L"Verruckt" },
+		{ "zm_cosmodrome", L"Ascension" },
+		{ "zm_moon",       L"Moon" },
+		{ "zm_prototype",  L"Nacht der Untoten" },
+		{ "zm_sumpf",      L"Shi No Numa" },
+		{ "zm_temple",     L"Shangri-La" },
+		{ "zm_theater",    L"Kino der Toten" },
+		{ "zm_tomb",       L"Origins" },
+	};
+
+	constexpr const wchar_t* kZmMapStats[] = {
+		L"score",
+		L"games played",
+		L"rounds survived",
+		L"highest round",
+		L"time played",
+		L"downs",
+	};
+
+	constexpr int kMapCount = static_cast<int>(std::size(kZmMaps));
+	constexpr int kMapStatCount = static_cast<int>(std::size(kZmMapStats));
 
 	// Lines drawn in the box, and how many entries are kept behind it.
 	constexpr int kActivityLines = 5;
@@ -251,7 +330,7 @@ namespace
 		RECT title{}, version{}, tabSetup{}, tabUnlocks{}, tabStats{}, tabMaps{}, headerRule{};
 		// Maps
 		RECT mapsIntro{}, mapListLabel{}, mapStatListLabel{};
-		RECT mapRows[14]{}, mapStatRows[6]{};
+		RECT mapRows[kMapCount]{}, mapStatRows[kMapStatCount]{};
 		RECT mapValueRule{}, mapValueLabel{}, mapValueField{}, mapHint{};
 
 		// Setup
@@ -282,6 +361,10 @@ namespace
 		HWND nameField = nullptr;
 		HWND passwordField = nullptr;
 		HBRUSH fieldBrush = nullptr;
+		// Kept between paints and rebuilt only when the client size changes:
+		// every hover repaints, and a full-window bitmap each time adds up.
+		HBITMAP backBuffer = nullptr;
+		SIZE backBufferSize{};
 
 		HFONT fontTitle = nullptr;
 		HFONT fontHero = nullptr;
@@ -307,7 +390,7 @@ namespace
 		bool autoInstallMods = false;
 		bool autoInject = false;
 		bool autoUpdate = false;
-		int hotkey = 0x79;
+		int hotkey = kDefaultHotkey;
 
 		// What a stats write should touch.
 		bool writeItems = true;
@@ -392,34 +475,6 @@ namespace
 	{
 		return point.x >= bounds.left && point.x < bounds.right &&
 			point.y >= bounds.top && point.y < bounds.bottom;
-	}
-
-	std::wstring widen(const std::string& text)
-	{
-		if (text.empty())
-		{
-			return {};
-		}
-		const int needed = MultiByteToWideChar(CP_UTF8, 0, text.c_str(),
-			static_cast<int>(text.size()), nullptr, 0);
-		std::wstring out(static_cast<std::size_t>(needed), L'\0');
-		MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
-			out.data(), needed);
-		return out;
-	}
-
-	std::string narrow(const std::wstring& text)
-	{
-		if (text.empty())
-		{
-			return {};
-		}
-		const int needed = WideCharToMultiByte(CP_UTF8, 0, text.c_str(),
-			static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
-		std::string out(static_cast<std::size_t>(needed), '\0');
-		WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
-			out.data(), needed, nullptr, nullptr);
-		return out;
 	}
 
 	std::wstring fieldText(HWND field)
@@ -525,6 +580,21 @@ namespace
 		return L"Ready — the patch can go in now.";
 	}
 
+	// Where a saved change lands, given the state of the game.
+	std::wstring describeTarget()
+	{
+		switch (ui.patch.state)
+		{
+		case inject::State::PatchLoaded:
+			return L"The patch is running — this takes effect right away.";
+		case inject::State::PatchNotLoaded:
+			return L"The game is running without the patch — turn it on in Setup.";
+		case inject::State::GameNotRunning:
+		default:
+			return L"Saved for the next time you start the game.";
+		}
+	}
+
 	std::wstring injectButtonLabel()
 	{
 		if (ui.injecting)
@@ -545,47 +615,23 @@ namespace
 
 	const char* const* statNames()
 	{
-		switch (ui.statsTree)
-		{
-		case StatsTree::Multiplayer:	return kMpStatNames;
-		case StatsTree::Campaign:	return kCpStatNames;
-		case StatsTree::Zombies:
-		default:			return kZmStatNames;
-		}
+		return treeInfo(ui.statsTree).names;
 	}
 
 	int statNameCount()
 	{
-		switch (ui.statsTree)
-		{
-		case StatsTree::Multiplayer:	return static_cast<int>(std::size(kMpStatNames));
-		case StatsTree::Campaign:	return static_cast<int>(std::size(kCpStatNames));
-		case StatsTree::Zombies:
-		default:			return static_cast<int>(std::size(kZmStatNames));
-		}
+		return treeInfo(ui.statsTree).nameCount;
 	}
 
 	// The statsmode value the patch understands for the current tree.
 	const char* statsTreeKey()
 	{
-		switch (ui.statsTree)
-		{
-		case StatsTree::Multiplayer:	return "mp";
-		case StatsTree::Campaign:	return "cp";
-		case StatsTree::Zombies:
-		default:			return "zm";
-		}
+		return treeInfo(ui.statsTree).mode;
 	}
 
 	std::wstring statsTreeLabel(StatsTree tree)
 	{
-		switch (tree)
-		{
-		case StatsTree::Multiplayer:	return L"Multiplayer";
-		case StatsTree::Campaign:	return L"Campaign";
-		case StatsTree::Zombies:
-		default:			return L"Zombies";
-		}
+		return treeInfo(tree).label;
 	}
 
 	std::string lowered(const std::string& text)
@@ -597,50 +643,6 @@ namespace
 		}
 		return out;
 	}
-
-	// Recomputes which stats match the search box.
-	// ---------------------------------------------------------------------
-	// Per-map zombies stats
-	//
-	// playerstatsbymap[map]/stats[stat]/statvalue, where both indices come
-	// from the zombies DDL's own enums (maps_e and mapsstats_e, read out of
-	// the live asset). The list below is those enums in order - the index IS
-	// the position, so do not reorder either array.
-	//
-	// The friendly names are what players call the maps; both they and the
-	// raw zm_ names are searchable, since community posts use either.
-	// ---------------------------------------------------------------------
-	struct ZmMap
-	{
-		const char* id;
-		const wchar_t* name;
-	};
-
-	constexpr ZmMap kZmMaps[] = {
-		{ "zm_zod",        L"Shadows of Evil" },
-		{ "zm_factory",    L"The Giant" },
-		{ "zm_castle",     L"Der Eisendrache" },
-		{ "zm_island",     L"Zetsubou No Shima" },
-		{ "zm_stalingrad", L"Gorod Krovi" },
-		{ "zm_genesis",    L"Revelations" },
-		{ "zm_asylum",     L"Verruckt" },
-		{ "zm_cosmodrome", L"Ascension" },
-		{ "zm_moon",       L"Moon" },
-		{ "zm_prototype",  L"Nacht der Untoten" },
-		{ "zm_sumpf",      L"Shi No Numa" },
-		{ "zm_temple",     L"Shangri-La" },
-		{ "zm_theater",    L"Kino der Toten" },
-		{ "zm_tomb",       L"Origins" },
-	};
-
-	constexpr const wchar_t* kZmMapStats[] = {
-		L"score",
-		L"games played",
-		L"rounds survived",
-		L"highest round",
-		L"time played",
-		L"downs",
-	};
 
 	// ---------------------------------------------------------------------
 	// The stats most people actually want, in plain words
@@ -691,26 +693,8 @@ namespace
 		{ "misses",            L"Shots missed",          L"",           0, kStatValueMax },
 	};
 
-	// The curated entry for a stat, or nullptr when it is not one of them.
-	const CommonStat* commonFor(int index)
-	{
-		if (index < 0 || index >= statNameCount())
-		{
-			return nullptr;
-		}
-		const char* raw = statNames()[index];
-		for (const CommonStat& entry : kCommonStats)
-		{
-			if (std::strcmp(entry.raw, raw) == 0)
-			{
-				return &entry;
-			}
-		}
-		return nullptr;
-	}
-
-	// The curated entry for a stat by its engine name, for the two the rank
-	// boxes write without the list being on them.
+	// The curated entry for a stat by its engine name, or nullptr when it is
+	// not one of them.
 	const CommonStat* commonNamed(const char* raw)
 	{
 		for (const CommonStat& entry : kCommonStats)
@@ -721,6 +705,16 @@ namespace
 			}
 		}
 		return nullptr;
+	}
+
+	// The same, for an index into the tree in view.
+	const CommonStat* commonFor(int index)
+	{
+		if (index < 0 || index >= statNameCount())
+		{
+			return nullptr;
+		}
+		return commonNamed(statNames()[index]);
 	}
 
 	struct Bounds
@@ -749,12 +743,9 @@ namespace
 		return Bounds{ 0, fallbackMax };
 	}
 
-	// Highest playerstatslist index the editor will offer by hand. The game
-	// bounds-checks the real arrays and the patch refuses anything it cannot
-	// walk, so an index past the end costs a refused write, not a crash.
-	// One past the end of the tree in view. The patch refuses an index the
-	// live array does not have, so this only stops the editor offering rows
-	// that could never be written.
+	// Highest playerstatslist index the editor will offer: the last one in the
+	// tree in view. The patch refuses an index the live array does not have,
+	// so this only stops the editor offering rows that could never be written.
 	int maxStatIndex()
 	{
 		return statNameCount() - 1;
@@ -796,17 +787,16 @@ namespace
 			{
 				ui.statSearchKeys.push_back(lowered(names[i]));
 			}
-			// Resolve the plain-English shortlist for this tree at the same time.
+			// Resolve the plain-English shortlist for this tree at the same
+			// time, in kCommonStats order.
 			ui.commonStats.clear();
 			for (const CommonStat& entry : kCommonStats)
 			{
-				for (int i = 0; i < count; ++i)
+				const auto found = std::find_if(names, names + count,
+					[&](const char* name) { return std::strcmp(name, entry.raw) == 0; });
+				if (found != names + count)
 				{
-					if (std::strcmp(names[i], entry.raw) == 0)
-					{
-						ui.commonStats.push_back(i);
-						break;
-					}
+					ui.commonStats.push_back(static_cast<int>(found - names));
 				}
 			}
 			ui.statSearchKeysTree = ui.statsTree;
@@ -815,23 +805,13 @@ namespace
 		return ui.statSearchKeys;
 	}
 
+	// Recomputes which stats match the search box.
 	void refilterStats()
 	{
 		const std::string needle = lowered(narrow(fieldText(ui.searchField)));
+		const std::vector<std::string>& keys = statSearchKeys();   // also resolves commonStats
 		ui.statMatches.clear();
 
-		// A plain number reaches that index directly. Campaign stats have no
-		// name table in the patch, so this is the only way to touch them.
-		if (!needle.empty() &&
-			needle.find_first_not_of("0123456789") == std::string::npos)
-		{
-			const long typed = strtol(needle.c_str(), nullptr, 10);
-			if (typed >= 0 && typed <= maxStatIndex())
-			{
-				ui.statMatches.push_back(static_cast<int>(typed));
-			}
-		}
-		const std::vector<std::string>& keys = statSearchKeys();
 		if (needle.empty())
 		{
 			// Nothing typed: the ones people actually want, in plain words.
@@ -839,26 +819,45 @@ namespace
 			ui.statScroll = 0;
 			return;
 		}
+
+		// A plain number also reaches the stat at that index, listed first.
+		int typedIndex = -1;
+		if (needle.find_first_not_of("0123456789") == std::string::npos)
+		{
+			const long typed = strtol(needle.c_str(), nullptr, 10);
+			if (typed >= 0 && typed <= maxStatIndex())
+			{
+				typedIndex = static_cast<int>(typed);
+				ui.statMatches.push_back(typedIndex);
+			}
+		}
 		const int count = static_cast<int>(keys.size());
 		for (int i = 0; i < count; ++i)
 		{
-			if (!ui.statMatches.empty() && ui.statMatches.front() == i)
-			{
-				continue;   // already added as a typed index
-			}
-			if (needle.empty() || keys[i].find(needle) != std::string::npos)
+			if (i != typedIndex && keys[i].find(needle) != std::string::npos)
 			{
 				ui.statMatches.push_back(i);
 			}
 		}
-		if (ui.statScroll > static_cast<int>(ui.statMatches.size()) - 1)
+		if (ui.statScroll < 0 || ui.statScroll > static_cast<int>(ui.statMatches.size()) - 1)
 		{
 			ui.statScroll = 0;
 		}
-		if (ui.statScroll < 0)
+	}
+
+	// Shows or hides an edit control and fits it inside the field box drawn
+	// for it. Before createWindow has made the controls there is nothing to do.
+	void placeField(HWND field, const RECT& box, bool visible)
+	{
+		if (!field)
 		{
-			ui.statScroll = 0;
+			return;
 		}
+		ShowWindow(field, visible ? SW_SHOW : SW_HIDE);
+		const int pad = scale(12);
+		MoveWindow(field, box.left + pad, box.top + scale(7),
+			(box.right - box.left) - pad * 2, (box.bottom - box.top) - scale(14), TRUE);
+		SendMessageW(field, WM_SETFONT, reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
 	}
 
 	void layout()
@@ -936,13 +935,13 @@ namespace
 		// Maps: pick a map on the left, a stat on the right, set a value.
 		box.mapsIntro = makeRect(kMargin, 90, kRight, 108);
 		box.mapListLabel = makeRect(kMargin, 114, 300, 132);
-		for (int i = 0; i < 14; ++i)
+		for (int i = 0; i < kMapCount; ++i)
 		{
 			const int top = 136 + i * 20;
 			box.mapRows[i] = makeRect(kMargin, top, 300, top + 19);
 		}
 		box.mapStatListLabel = makeRect(312, 114, kRight, 132);
-		for (int i = 0; i < 6; ++i)
+		for (int i = 0; i < kMapStatCount; ++i)
 		{
 			const int top = 136 + i * 26;
 			box.mapStatRows[i] = makeRect(312, top, kRight, top + 24);
@@ -1012,15 +1011,14 @@ namespace
 			ui.widgets.push_back({ IdSetRank, WidgetKind::Button,
 				makeRect(326, 400, 450, 432), L"Set level" });
 		}
-
 		else if (ui.tab == Tab::Maps)
 		{
-			for (int i = 0; i < 14; ++i)
+			for (int i = 0; i < kMapCount; ++i)
 			{
 				ui.widgets.push_back({ static_cast<WidgetId>(kMapRowBase + i),
 					WidgetKind::Button, box.mapRows[i] });
 			}
-			for (int i = 0; i < 6; ++i)
+			for (int i = 0; i < kMapStatCount; ++i)
 			{
 				ui.widgets.push_back({ static_cast<WidgetId>(kMapStatRowBase + i),
 					WidgetKind::Button, box.mapStatRows[i] });
@@ -1040,78 +1038,38 @@ namespace
 		ui.widgets.push_back({ IdClose, WidgetKind::Button, makeRect(490, 458, kRight, 490),
 			L"Close" });
 
-		if (ui.searchField)
-		{
-			const bool stats = ui.tab == Tab::Stats;
-			const bool maps = ui.tab == Tab::Maps;
-			const bool unlocks = ui.tab == Tab::Unlocks;
-			ShowWindow(ui.searchField, stats ? SW_SHOW : SW_HIDE);
-			ShowWindow(ui.levelField, stats ? SW_SHOW : SW_HIDE);
-			ShowWindow(ui.prestigeField, stats ? SW_SHOW : SW_HIDE);
-			// One value box, shared: the Stats tab and the Maps tab both use it.
-			ShowWindow(ui.valueField, (stats || maps) ? SW_SHOW : SW_HIDE);
-			const RECT valueBox = maps ? box.mapValueField : box.valueField;
-			const int pad = scale(12);
-			MoveWindow(ui.searchField, box.searchField.left + pad,
-				box.searchField.top + scale(7),
-				(box.searchField.right - box.searchField.left) - pad * 2,
-				(box.searchField.bottom - box.searchField.top) - scale(14), TRUE);
-			MoveWindow(ui.valueField, valueBox.left + pad,
-				valueBox.top + scale(7),
-				(valueBox.right - valueBox.left) - pad * 2,
-				(valueBox.bottom - valueBox.top) - scale(14), TRUE);
-			SendMessageW(ui.searchField, WM_SETFONT,
-				reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
-			MoveWindow(ui.levelField, box.levelField.left + pad,
-				box.levelField.top + scale(7),
-				(box.levelField.right - box.levelField.left) - pad * 2,
-				(box.levelField.bottom - box.levelField.top) - scale(14), TRUE);
-			MoveWindow(ui.prestigeField, box.prestigeField.left + pad,
-				box.prestigeField.top + scale(7),
-				(box.prestigeField.right - box.prestigeField.left) - pad * 2,
-				(box.prestigeField.bottom - box.prestigeField.top) - scale(14), TRUE);
-			ShowWindow(ui.vialsField, unlocks ? SW_SHOW : SW_HIDE);
-			MoveWindow(ui.vialsField, box.vialsField.left + pad,
-				box.vialsField.top + scale(7),
-				(box.vialsField.right - box.vialsField.left) - pad * 2,
-				(box.vialsField.bottom - box.vialsField.top) - scale(14), TRUE);
-			SendMessageW(ui.vialsField, WM_SETFONT,
-				reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
-			SendMessageW(ui.valueField, WM_SETFONT,
-				reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
-			SendMessageW(ui.levelField, WM_SETFONT,
-				reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
-			SendMessageW(ui.prestigeField, WM_SETFONT,
-				reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
-		}
+		const bool setup = ui.tab == Tab::Setup;
+		const bool unlocks = ui.tab == Tab::Unlocks;
+		const bool stats = ui.tab == Tab::Stats;
+		const bool maps = ui.tab == Tab::Maps;
+		placeField(ui.nameField, box.nameField, setup);
+		placeField(ui.passwordField, box.passwordField, setup);
+		placeField(ui.vialsField, box.vialsField, unlocks);
+		placeField(ui.searchField, box.searchField, stats);
+		placeField(ui.levelField, box.levelField, stats);
+		placeField(ui.prestigeField, box.prestigeField, stats);
+		// One value box, shared: the Stats tab and the Maps tab both use it.
+		placeField(ui.valueField, maps ? box.mapValueField : box.valueField, stats || maps);
+	}
 
-		if (ui.nameField)
+	// The widget with this id on the current tab, or nullptr.
+	Widget* findWidget(WidgetId id)
+	{
+		for (Widget& widget : ui.widgets)
 		{
-			const bool setup = ui.tab == Tab::Setup;
-			ShowWindow(ui.nameField, setup ? SW_SHOW : SW_HIDE);
-			ShowWindow(ui.passwordField, setup ? SW_SHOW : SW_HIDE);
-
-			const int pad = scale(12);
-			MoveWindow(ui.nameField, box.nameField.left + pad, box.nameField.top + scale(7),
-				(box.nameField.right - box.nameField.left) - pad * 2,
-				(box.nameField.bottom - box.nameField.top) - scale(14), TRUE);
-			MoveWindow(ui.passwordField, box.passwordField.left + pad,
-				box.passwordField.top + scale(7),
-				(box.passwordField.right - box.passwordField.left) - pad * 2,
-				(box.passwordField.bottom - box.passwordField.top) - scale(14), TRUE);
-			SendMessageW(ui.nameField, WM_SETFONT, reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
-			SendMessageW(ui.passwordField, WM_SETFONT, reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
+			if (widget.id == id)
+			{
+				return &widget;
+			}
 		}
+		return nullptr;
 	}
 
 	void refreshInjectLabel()
 	{
-		for (Widget& widget : ui.widgets)
+		if (Widget* button = findWidget(IdInject))
 		{
-			if (widget.id == IdInject)
-			{
-				widget.label = injectButtonLabel();
-			}
+			button->label = injectButtonLabel();
 		}
 	}
 
@@ -1147,9 +1105,6 @@ namespace
 	}
 
 	// ---------------------------------------------------------------------
-	// Config
-	// ---------------------------------------------------------------------
-	// ---------------------------------------------------------------------
 	// The activity box
 	//
 	// Every action the window performs lands here: what it was, whether it
@@ -1179,7 +1134,7 @@ namespace
 	}
 
 	// Something happened, with nothing to time and nothing to fail.
-	void setStatus(const std::wstring& text)
+	void noteInfo(const std::wstring& text)
 	{
 		append(text, Result::Info, false, 0);
 	}
@@ -1201,651 +1156,19 @@ namespace
 		append(text, Result::Ok, true, watch.ms());
 	}
 
+	void noteOk(const std::wstring& text)
+	{
+		append(text, Result::Ok, false, 0);
+	}
+
 	// ---------------------------------------------------------------------
-	// Update check
-	//
-	// Asks GitHub for the newest published release of the patch and compares
-	// its tag with the version this build reports. Read-only: nothing is
-	// downloaded and no file is touched. It runs on a worker thread at
-	// startup so a slow or missing network never holds the window up, and
-	// the result goes into the activity box either way.
+	// Updates (the check and the install live in gui/update.cpp)
 	// ---------------------------------------------------------------------
-	constexpr const wchar_t* kUpdateHost = L"api.github.com";
-	constexpr const wchar_t* kUpdatePath =
-		L"/repos/vperked/T7Patch-src/releases/latest";
-	constexpr const wchar_t* kReleasesPage =
-		L"https://github.com/vperked/T7Patch-src/releases/latest";
-
-	struct Version
-	{
-		int major = 0;
-		int minor = 0;
-
-		bool valid() const { return major > 0 || minor > 0; }
-		bool newerThan(const Version& other) const
-		{
-			return major != other.major ? major > other.major : minor > other.minor;
-		}
-	};
-
-	// First "<digits>.<digits>" in the text, so it reads both "Version 3.10"
-	// and a "v3.11" release tag.
-	Version parseVersion(const std::wstring& text)
-	{
-		for (std::size_t i = 0; i < text.size(); ++i)
-		{
-			if (!iswdigit(text[i]))
-			{
-				continue;
-			}
-			std::size_t cut = i;
-			int major = 0;
-			while (cut < text.size() && iswdigit(text[cut]))
-			{
-				major = major * 10 + (text[cut] - L'0');
-				++cut;
-			}
-			if (cut >= text.size() || text[cut] != L'.')
-			{
-				i = cut;
-				continue;
-			}
-			++cut;
-			if (cut >= text.size() || !iswdigit(text[cut]))
-			{
-				i = cut;
-				continue;
-			}
-			int minor = 0;
-			while (cut < text.size() && iswdigit(text[cut]))
-			{
-				minor = minor * 10 + (text[cut] - L'0');
-				++cut;
-			}
-			return Version{ major, minor };
-		}
-		return {};
-	}
-
-	// One HTTPS GET. Returns the body, or empty with `status` left at what
-	// the server said (0 when the request never got that far).
-	std::string httpGet(const wchar_t* host, const wchar_t* path, unsigned& status)
-	{
-		std::string body;
-		status = 0;
-
-		// A generic agent: GitHub rejects requests without one, and nothing
-		// about the person using this belongs in it.
-		const HINTERNET session = WinHttpOpen(L"T7Patch-Updater",
-			WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
-			WINHTTP_NO_PROXY_BYPASS, 0);
-		if (!session)
-		{
-			return body;
-		}
-		WinHttpSetTimeouts(session, 4000, 4000, 6000, 6000);
-
-		const HINTERNET connection = WinHttpConnect(session, host,
-			INTERNET_DEFAULT_HTTPS_PORT, 0);
-		if (!connection)
-		{
-			WinHttpCloseHandle(session);
-			return body;
-		}
-
-		const HINTERNET request = WinHttpOpenRequest(connection, L"GET", path,
-			nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-			WINHTTP_FLAG_SECURE);
-		if (!request)
-		{
-			WinHttpCloseHandle(connection);
-			WinHttpCloseHandle(session);
-			return body;
-		}
-
-		const wchar_t* headers = L"Accept: application/vnd.github+json\r\n";
-		bool ok = WinHttpSendRequest(request, headers, static_cast<DWORD>(-1),
-			WINHTTP_NO_REQUEST_DATA, 0, 0, 0) != FALSE;
-		if (ok)
-		{
-			ok = WinHttpReceiveResponse(request, nullptr) != FALSE;
-		}
-		if (ok)
-		{
-			DWORD code = 0;
-			DWORD size = sizeof(code);
-			if (WinHttpQueryHeaders(request,
-				WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-				WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX))
-			{
-				status = code;
-			}
-
-			for (;;)
-			{
-				DWORD available = 0;
-				if (!WinHttpQueryDataAvailable(request, &available) || available == 0)
-				{
-					break;
-				}
-				if (body.size() + available > 512 * 1024)
-				{
-					break;   // a release blob should never be this big
-				}
-				std::string chunk(available, '\0');
-				DWORD read = 0;
-				if (!WinHttpReadData(request, chunk.data(), available, &read) || read == 0)
-				{
-					break;
-				}
-				chunk.resize(read);
-				body += chunk;
-			}
-		}
-
-		WinHttpCloseHandle(request);
-		WinHttpCloseHandle(connection);
-		WinHttpCloseHandle(session);
-		return body;
-	}
-
-	// Pulls one "key":"value" out of a JSON object. Enough for two string
-	// fields; a parser would be a library this build does not have.
-	std::string jsonField(const std::string& json, const char* key)
-	{
-		const std::string needle = std::string("\"") + key + "\"";
-		std::size_t at = json.find(needle);
-		if (at == std::string::npos)
-		{
-			return {};
-		}
-		at = json.find(':', at + needle.size());
-		if (at == std::string::npos)
-		{
-			return {};
-		}
-		++at;
-		while (at < json.size() && (json[at] == ' ' || json[at] == '\t'))
-		{
-			++at;
-		}
-		if (at >= json.size() || json[at] != '"')
-		{
-			return {};
-		}
-		++at;
-		std::string value;
-		while (at < json.size() && json[at] != '"')
-		{
-			if (json[at] == '\\' && at + 1 < json.size())
-			{
-				++at;   // keep it simple: take the escaped char as-is
-			}
-			value += json[at];
-			++at;
-		}
-		return value;
-	}
-
-	struct UpdateResult
-	{
-		bool reached = false;      // the server answered at all
-		unsigned status = 0;
-		bool available = false;
-		std::wstring latest;       // the release tag
-		std::wstring url;
-		unsigned ms = 0;
-	};
-
-	DWORD WINAPI updateThread(LPVOID)
-	{
-		const Stopwatch watch;
-		auto* result = new UpdateResult();
-
-		unsigned status = 0;
-		const std::string body = httpGet(kUpdateHost, kUpdatePath, status);
-		result->status = status;
-		result->reached = status != 0;
-		result->ms = watch.ms();
-
-		if (status == 200)
-		{
-			const std::wstring tag = widen(jsonField(body, "tag_name"));
-			const std::string page = jsonField(body, "html_url");
-			result->latest = tag;
-			result->url = page.empty() ? kReleasesPage : widen(page);
-
-			const Version latest = parseVersion(tag);
-			const Version mine = parseVersion(kVersionLabel);
-			result->available = latest.valid() && mine.valid() && latest.newerThan(mine);
-		}
-
-		PostMessageW(ui.window, WM_UPDATE_DONE, 0,
-			reinterpret_cast<LPARAM>(result));
-		return 0;
-	}
-
-	void startUpdateCheck()
-	{
-		if (const HANDLE thread = CreateThread(nullptr, 0, updateThread, nullptr, 0, nullptr))
-		{
-			CloseHandle(thread);
-		}
-	}
-
 	void openReleasePage()
 	{
-		const std::wstring url = ui.updateUrl.empty() ? kReleasesPage : ui.updateUrl;
+		const std::wstring url = ui.updateUrl.empty() ? update::kReleasesPage : ui.updateUrl;
 		ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-		setStatus(L"Opened the download page in your browser.");
-	}
-
-	// ---------------------------------------------------------------------
-	// Installing an update
-	//
-	// Only reached when "Install updates automatically" is on and the check
-	// found a newer release. It downloads the two loose binaries the release
-	// publishes (no zip: this build has no unzip of its own) and swaps them
-	// in beside the running exe.
-	//
-	// Windows will not let a running image or a loaded DLL be overwritten,
-	// but it will let it be RENAMED. So each file is moved aside to .old and
-	// the new one takes its place; the running copy keeps executing from the
-	// renamed file and the next start picks up the new one. Leftover .old
-	// files are swept at startup.
-	//
-	// The patch DLL is skipped while the game holds it - renaming it under a
-	// running game would leave the game on the old code with no way back.
-	// ---------------------------------------------------------------------
-	std::wstring folderOf(const std::wstring& path)
-	{
-		const std::size_t cut = path.find_last_of(L"\\/");
-		return cut == std::wstring::npos ? L"." : path.substr(0, cut);
-	}
-
-	std::wstring ownExePath()
-	{
-		wchar_t self[MAX_PATH]{};
-		const DWORD length = GetModuleFileNameW(nullptr, self, MAX_PATH);
-		return (length && length < MAX_PATH) ? std::wstring(self) : std::wstring();
-	}
-
-	// Deletes the .old files a previous update left behind.
-	void sweepOldFiles()
-	{
-		const std::wstring here = folderOf(ownExePath());
-		for (const wchar_t* name : { L"\\T7PatchSettings.exe.old", L"\\T7Patch.dll.old" })
-		{
-			DeleteFileW((here + name).c_str());
-		}
-	}
-
-	// The download URL of one asset in a GitHub release payload. Each asset
-	// object carries "name" before "browser_download_url", so the first URL
-	// after the matching name is that asset's.
-	std::string assetUrl(const std::string& json, const char* assetName)
-	{
-		const std::string needle = std::string("\"name\":\"") + assetName + "\"";
-		const std::size_t at = json.find(needle);
-		if (at == std::string::npos)
-		{
-			return {};
-		}
-		const std::size_t key = json.find("\"browser_download_url\"", at);
-		if (key == std::string::npos)
-		{
-			return {};
-		}
-		const std::size_t open = json.find('"', json.find(':', key) + 1);
-		if (open == std::string::npos)
-		{
-			return {};
-		}
-		const std::size_t close = json.find('"', open + 1);
-		return close == std::string::npos ? std::string() : json.substr(open + 1, close - open - 1);
-	}
-
-	// Release assets are served from github.com and, after GitHub's redirect,
-	// from *.githubusercontent.com. Anything else is not a release of ours.
-	bool isReleaseHost(const std::wstring& host)
-	{
-		const auto endsWith = [&](const wchar_t* suffix)
-		{
-			const std::size_t length = wcslen(suffix);
-			return host.size() >= length &&
-				_wcsicmp(host.c_str() + host.size() - length, suffix) == 0;
-		};
-		return _wcsicmp(host.c_str(), L"github.com") == 0 ||
-			endsWith(L".githubusercontent.com");
-	}
-
-	// A staged binary has to be what it claims before it replaces a working
-	// one: a 64-bit PE of the right kind, and for the patch DLL one that
-	// exports the entry point the injector calls. A truncated or HTML-error
-	// download fails here instead of becoming the new exe or DLL.
-	bool isValidStagedBinary(const std::wstring& path, bool expectDll)
-	{
-		constexpr DWORD kMaxBinaryBytes = 64u * 1024u * 1024u;
-		const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
-			nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-		if (file == INVALID_HANDLE_VALUE)
-		{
-			return false;
-		}
-		const DWORD length = GetFileSize(file, nullptr);
-		if (length == INVALID_FILE_SIZE || length < 0x400 || length > kMaxBinaryBytes)
-		{
-			CloseHandle(file);
-			return false;
-		}
-		std::string bytes(length, '\0');
-		DWORD read = 0;
-		const bool readAll = ReadFile(file, bytes.data(), length, &read, nullptr) && read == length;
-		CloseHandle(file);
-		if (!readAll)
-		{
-			return false;
-		}
-
-		IMAGE_DOS_HEADER dos{};
-		std::memcpy(&dos, bytes.data(), sizeof(dos));
-		if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 ||
-			static_cast<std::size_t>(dos.e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > bytes.size())
-		{
-			return false;
-		}
-		IMAGE_NT_HEADERS64 nt{};
-		std::memcpy(&nt, bytes.data() + dos.e_lfanew, sizeof(nt));
-		if (nt.Signature != IMAGE_NT_SIGNATURE ||
-			nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
-			nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-			((nt.FileHeader.Characteristics & IMAGE_FILE_DLL) != 0) != expectDll)
-		{
-			return false;
-		}
-		return !expectDll || bytes.find("zbr_run_gamemode_lui") != std::string::npos;
-	}
-
-	// GETs a URL to a file. Follows the redirect GitHub uses for assets, so
-	// the host is taken from the URL rather than assumed. Succeeds only when
-	// every byte the server announced arrived and was written.
-	bool downloadTo(const std::wstring& url, const std::wstring& target, unsigned& status)
-	{
-		status = 0;
-
-		URL_COMPONENTS parts{};
-		parts.dwStructSize = sizeof(parts);
-		wchar_t host[256]{};
-		wchar_t path[2048]{};
-		parts.lpszHostName = host;
-		parts.dwHostNameLength = static_cast<DWORD>(std::size(host));
-		parts.lpszUrlPath = path;
-		parts.dwUrlPathLength = static_cast<DWORD>(std::size(path));
-		if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts))
-		{
-			return false;
-		}
-		if (parts.nScheme != INTERNET_SCHEME_HTTPS)
-		{
-			return false;   // never fetch an update over plain http
-		}
-		if (!isReleaseHost(host))
-		{
-			return false;
-		}
-
-		const HINTERNET session = WinHttpOpen(L"T7Patch-Updater",
-			WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
-			WINHTTP_NO_PROXY_BYPASS, 0);
-		if (!session)
-		{
-			return false;
-		}
-		WinHttpSetTimeouts(session, 5000, 5000, 20000, 20000);
-
-		bool ok = false;
-		if (const HINTERNET connection = WinHttpConnect(session, host, parts.nPort, 0))
-		{
-			const HINTERNET request = WinHttpOpenRequest(connection, L"GET", path,
-				nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-				WINHTTP_FLAG_SECURE);
-			if (request)
-			{
-				if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-						WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-					WinHttpReceiveResponse(request, nullptr))
-				{
-					DWORD code = 0;
-					DWORD size = sizeof(code);
-					WinHttpQueryHeaders(request,
-						WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-						WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX);
-					status = code;
-
-					// After the redirect: the file must still come from GitHub.
-					wchar_t finalUrl[2048]{};
-					DWORD finalUrlBytes = sizeof(finalUrl);
-					bool hostOk = false;
-					if (WinHttpQueryOption(request, WINHTTP_OPTION_URL, finalUrl, &finalUrlBytes))
-					{
-						URL_COMPONENTS landed{};
-						landed.dwStructSize = sizeof(landed);
-						wchar_t finalHost[256]{};
-						landed.lpszHostName = finalHost;
-						landed.dwHostNameLength = static_cast<DWORD>(std::size(finalHost));
-						hostOk = WinHttpCrackUrl(finalUrl, 0, 0, &landed) &&
-							landed.nScheme == INTERNET_SCHEME_HTTPS && isReleaseHost(finalHost);
-					}
-
-					// What the server says the body is; absent means unknown.
-					DWORD announced = 0;
-					DWORD announcedSize = sizeof(announced);
-					const bool knowsLength = WinHttpQueryHeaders(request,
-						WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-						WINHTTP_HEADER_NAME_BY_INDEX, &announced, &announcedSize,
-						WINHTTP_NO_HEADER_INDEX) != FALSE;
-
-					if (code == 200 && hostOk)
-					{
-						const HANDLE file = CreateFileW(target.c_str(), GENERIC_WRITE, 0,
-							nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-						if (file != INVALID_HANDLE_VALUE)
-						{
-							// Success is earned: only a clean end of stream with
-							// every announced byte written counts. A dropped
-							// connection or a failed read leaves `ok` false.
-							std::vector<char> chunk(64 * 1024);
-							unsigned long long total = 0;
-							bool finished = false;
-							bool failed = false;
-							while (!finished && !failed)
-							{
-								DWORD available = 0;
-								if (!WinHttpQueryDataAvailable(request, &available))
-								{
-									failed = true;
-								}
-								else if (available == 0)
-								{
-									finished = true;
-								}
-								else
-								{
-									const DWORD want = available > chunk.size()
-										? static_cast<DWORD>(chunk.size()) : available;
-									DWORD read = 0;
-									DWORD written = 0;
-									if (!WinHttpReadData(request, chunk.data(), want, &read) ||
-										read == 0 ||
-										!WriteFile(file, chunk.data(), read, &written, nullptr) ||
-										written != read)
-									{
-										failed = true;
-									}
-									total += read;
-								}
-							}
-							CloseHandle(file);
-							ok = finished && !failed && total > 0 &&
-								(!knowsLength || total == announced);
-							if (!ok)
-							{
-								DeleteFileW(target.c_str());
-							}
-						}
-					}
-				}
-				WinHttpCloseHandle(request);
-			}
-			WinHttpCloseHandle(connection);
-		}
-		WinHttpCloseHandle(session);
-		return ok;
-	}
-
-	// Moves `staged` over `live`, parking whatever is there as .old.
-	bool swapInPlace(const std::wstring& live, const std::wstring& staged)
-	{
-		const std::wstring parked = live + L".old";
-		DeleteFileW(parked.c_str());
-		if (GetFileAttributesW(live.c_str()) != INVALID_FILE_ATTRIBUTES &&
-			!MoveFileExW(live.c_str(), parked.c_str(), MOVEFILE_REPLACE_EXISTING))
-		{
-			return false;   // in use and not even renameable
-		}
-		if (!MoveFileExW(staged.c_str(), live.c_str(), MOVEFILE_REPLACE_EXISTING))
-		{
-			MoveFileExW(parked.c_str(), live.c_str(), MOVEFILE_REPLACE_EXISTING);  // put it back
-			return false;
-		}
-		return true;
-	}
-
-	struct InstallResult
-	{
-		bool ok = false;
-		bool exeUpdated = false;
-		bool dllUpdated = false;
-		bool dllHeldByGame = false;
-		std::wstring problem;
-		unsigned ms = 0;
-	};
-
-	DWORD WINAPI installThread(LPVOID)
-	{
-		const Stopwatch watch;
-		auto* result = new InstallResult();
-
-		unsigned status = 0;
-		const std::string body = httpGet(kUpdateHost, kUpdatePath, status);
-		if (status != 200)
-		{
-			result->problem = L"could not read the release";
-			result->ms = watch.ms();
-			PostMessageW(ui.window, WM_INSTALL_DONE, 0, reinterpret_cast<LPARAM>(result));
-			return 0;
-		}
-
-		const std::string exeUrl = assetUrl(body, "T7PatchSettings.exe");
-		const std::string dllUrl = assetUrl(body, "T7Patch.dll");
-		if (exeUrl.empty() || dllUrl.empty())
-		{
-			result->problem = L"that release has no loose binaries to install";
-			result->ms = watch.ms();
-			PostMessageW(ui.window, WM_INSTALL_DONE, 0, reinterpret_cast<LPARAM>(result));
-			return 0;
-		}
-
-		const std::wstring here = folderOf(ownExePath());
-		const std::wstring stagedExe = here + L"\\T7PatchSettings.exe.new";
-		const std::wstring stagedDll = here + L"\\T7Patch.dll.new";
-
-		unsigned exeStatus = 0;
-		unsigned dllStatus = 0;
-		const bool gotExe = downloadTo(widen(exeUrl), stagedExe, exeStatus);
-		const bool gotDll = downloadTo(widen(dllUrl), stagedDll, dllStatus);
-		const auto discardStaged = [&]
-		{
-			DeleteFileW(stagedExe.c_str());
-			DeleteFileW(stagedDll.c_str());
-		};
-		const auto finish = [&]
-		{
-			result->ms = watch.ms();
-			PostMessageW(ui.window, WM_INSTALL_DONE, 0, reinterpret_cast<LPARAM>(result));
-			return 0;
-		};
-		if (!gotExe || !gotDll)
-		{
-			discardStaged();
-			result->problem = L"the download did not finish";
-			return finish();
-		}
-		if (!isValidStagedBinary(stagedExe, false) || !isValidStagedBinary(stagedDll, true))
-		{
-			discardStaged();
-			result->problem = L"the download is not a valid T7 Patch binary";
-			return finish();
-		}
-
-		// All or nothing: the exe and the DLL ship as a pair, so neither is
-		// swapped unless both can be. The DLL goes first because a failed exe
-		// swap can still be undone by moving the parked DLL back.
-		const std::wstring liveDll = here + L"\\T7Patch.dll";
-		if (cfg::gameIsRunning())
-		{
-			// The game holds the DLL: leave it on the old code, and the exe with
-			// it, rather than split the pair.
-			result->dllHeldByGame = true;
-			discardStaged();
-			result->problem = L"close Black Ops III first - the patch is in use";
-			return finish();
-		}
-
-		result->dllUpdated = swapInPlace(liveDll, stagedDll);
-		if (!result->dllUpdated)
-		{
-			discardStaged();
-			result->problem = L"could not replace the patch DLL";
-			return finish();
-		}
-		result->exeUpdated = swapInPlace(ownExePath(), stagedExe);
-		if (!result->exeUpdated)
-		{
-			// Put the old DLL back so the pair still matches.
-			MoveFileExW((liveDll + L".old").c_str(), liveDll.c_str(), MOVEFILE_REPLACE_EXISTING);
-			result->dllUpdated = false;
-			discardStaged();
-			result->problem = L"could not replace the settings window";
-			return finish();
-		}
-		result->ok = true;
-		result->ms = watch.ms();
-
-		PostMessageW(ui.window, WM_INSTALL_DONE, 0, reinterpret_cast<LPARAM>(result));
-		return 0;
-	}
-
-	void startUpdateInstall()
-	{
-		if (const HANDLE thread = CreateThread(nullptr, 0, installThread, nullptr, 0, nullptr))
-		{
-			CloseHandle(thread);
-		}
-	}
-
-	std::wstring describeTarget()
-	{
-		switch (ui.patch.state)
-		{
-		case inject::State::PatchLoaded:
-			return L"The patch is running — this takes effect right away.";
-		case inject::State::PatchNotLoaded:
-			return L"The game is running without the patch — turn it on in Setup.";
-		case inject::State::GameNotRunning:
-		default:
-			return L"Saved for the next time you start the game.";
-		}
+		noteInfo(L"Opened the download page in your browser.");
 	}
 
 	// ---------------------------------------------------------------------
@@ -1886,85 +1209,84 @@ namespace
 	{
 		std::vector<std::string> out;
 		std::string entry;
+		const auto flush = [&]
+		{
+			if (std::string clean = trimmed(entry); !clean.empty())
+			{
+				out.push_back(std::move(clean));
+			}
+			entry.clear();
+		};
 		for (const char c : spec)
 		{
 			if (c == ';' || c == ',')
 			{
-				if (!trimmed(entry).empty())
-				{
-					out.push_back(trimmed(entry));
-				}
-				entry.clear();
-				continue;
+				flush();
 			}
-			entry += c;
+			else
+			{
+				entry += c;
+			}
 		}
-		if (!trimmed(entry).empty())
+		flush();
+		return out;
+	}
+
+	// Adds one entry to a spec, in the "; "-separated form the window writes.
+	void appendEntry(std::string& spec, const std::string& entry)
+	{
+		if (entry.empty())
 		{
-			out.push_back(trimmed(entry));
+			return;
+		}
+		if (!spec.empty())
+		{
+			spec += "; ";
+		}
+		spec += entry;
+	}
+
+	// The spec rewritten without the entries `drop` picks out.
+	template <typename Predicate>
+	std::string withoutEntries(const std::string& spec, Predicate drop)
+	{
+		std::string out;
+		for (const std::string& entry : splitCustom(spec))
+		{
+			if (!drop(entry))
+			{
+				appendEntry(out, entry);
+			}
 		}
 		return out;
 	}
 
 	bool isCardEntry(const std::string& entry)
 	{
-		for (const char* owned : kCardEntries)
-		{
-			if (entry == owned)
-			{
-				return true;
-			}
-		}
-		return false;
+		return std::find(std::begin(kCardEntries), std::end(kCardEntries), entry) !=
+			std::end(kCardEntries);
 	}
 
 	// On only when every entry the switch owns is present.
 	bool customHasCards(const std::string& spec)
 	{
 		const std::vector<std::string> entries = splitCustom(spec);
-		for (const char* owned : kCardEntries)
-		{
-			bool found = false;
-			for (const std::string& entry : entries)
+		return std::all_of(std::begin(kCardEntries), std::end(kCardEntries),
+			[&](const char* owned)
 			{
-				if (entry == owned)
-				{
-					found = true;
-					break;
-				}
-			}
-			if (!found)
-			{
-				return false;
-			}
-		}
-		return true;
+				return std::find(entries.begin(), entries.end(), owned) != entries.end();
+			});
 	}
 
+	// Drops the switch's entries and, when it is on, puts them back at the end.
 	std::string withCards(const std::string& spec, bool on)
 	{
-		std::string out;
-		for (const std::string& entry : splitCustom(spec))
-		{
-			if (isCardEntry(entry))
-			{
-				continue;   // ours: re-added below when the switch is on
-			}
-			if (!out.empty())
-			{
-				out += "; ";
-			}
-			out += entry;
-		}
+		std::string out = withoutEntries(spec, isCardEntry);
 		if (on)
 		{
 			for (const char* owned : kCardEntries)
 			{
-				if (!out.empty())
-				{
-					out += "; ";
-				}
-				out += owned;
+				appendEntry(out, owned);
 			}
 		}
 		return out;
@@ -2007,13 +1329,30 @@ namespace
 		StatTimeAlive, StatTimeTotal, StatWins,
 	};
 
-	constexpr int kMaxStatValue = 2000000000;
+	// Ceiling for a generated counter: fits a 32-bit `long` and the 32-bit
+	// statvalue member alike.
+	constexpr long kHistoryValueCap = 2000000000;
 
-	std::string historyPrefix(int index)
+	// The unlock_custom path of one playerstatslist entry's value.
+	std::string statPath(int index)
 	{
-		char prefix[64]{};
-		snprintf(prefix, sizeof(prefix), "playerstatslist[%d]/statvalue=", index);
-		return prefix;
+		return "playerstatslist[" + std::to_string(index) + "]/statvalue";
+	}
+
+	// "<statPath>=" for each faked counter. Built once: the unsaved-changes
+	// check tests every unlock_custom entry against all of them each tick.
+	const std::vector<std::string>& historyPrefixes()
+	{
+		static const std::vector<std::string> prefixes = []
+		{
+			std::vector<std::string> out;
+			for (const int index : kHistoryStats)
+			{
+				out.push_back(statPath(index) + "=");
+			}
+			return out;
+		}();
+		return prefixes;
 	}
 
 	// One roll of games played, everything else derived from it.
@@ -2033,8 +1372,8 @@ namespace
 			{
 				return 0;
 			}
-			return value > kMaxStatValue
-				? kMaxStatValue : static_cast<long>(value);
+			return value > kHistoryValueCap
+				? kHistoryValueCap : static_cast<long>(value);
 		};
 
 		const double games = pick(800.0, 2400.0);
@@ -2091,23 +1430,15 @@ namespace
 		std::string out;
 		for (const Written& written : values)
 		{
-			if (!out.empty())
-			{
-				out += "; ";
-			}
-			char entry[80]{};
-			snprintf(entry, sizeof(entry), "playerstatslist[%d]/statvalue=%ld",
-				written.index, written.value);
-			out += entry;
+			appendEntry(out, statPath(written.index) + "=" + std::to_string(written.value));
 		}
 		return out;
 	}
 
 	bool isHistoryEntry(const std::string& entry)
 	{
-		for (const int index : kHistoryStats)
+		for (const std::string& prefix : historyPrefixes())
 		{
-			const std::string prefix = historyPrefix(index);
 			if (entry.compare(0, prefix.size(), prefix) == 0)
 			{
 				return true;
@@ -2118,14 +1449,8 @@ namespace
 
 	bool customHasHistory(const std::string& spec)
 	{
-		for (const std::string& entry : splitCustom(spec))
-		{
-			if (isHistoryEntry(entry))
-			{
-				return true;
-			}
-		}
-		return false;
+		const std::vector<std::string> entries = splitCustom(spec);
+		return std::any_of(entries.begin(), entries.end(), isHistoryEntry);
 	}
 
 	std::string withHistory(const std::string& spec, bool on)
@@ -2137,32 +1462,29 @@ namespace
 			return spec;
 		}
 
-		std::string out;
-		for (const std::string& entry : splitCustom(spec))
-		{
-			if (isHistoryEntry(entry))
-			{
-				continue;
-			}
-			if (!out.empty())
-			{
-				out += "; ";
-			}
-			out += entry;
-		}
+		std::string out = withoutEntries(spec, isHistoryEntry);
 		if (on)
 		{
-			const std::string generated = generateHistory();
-			if (!generated.empty())
-			{
-				if (!out.empty())
-				{
-					out += "; ";
-				}
-				out += generated;
-			}
+			appendEntry(out, generateHistory());
 		}
 		return out;
+	}
+
+	// Sets one path in unlock_custom, replacing any entry already there for
+	// the same path instead of stacking another copy.
+	std::string withPath(const std::string& spec, const std::string& path,
+		unsigned long long value)
+	{
+		const std::string head = path + "=";
+		std::string out = withoutEntries(spec,
+			[&](const std::string& entry) { return entry.compare(0, head.size(), head) == 0; });
+		appendEntry(out, head + std::to_string(value));
+		return out;
+	}
+
+	std::string withStat(const std::string& spec, int index, unsigned long long value)
+	{
+		return withPath(spec, statPath(index), value);
 	}
 
 	// What unlock_custom currently parks in kVialsPath, or -1 when there is no
@@ -2202,22 +1524,87 @@ namespace
 		return withHistory(withCards(spec, cards), history);
 	}
 
+	// Switches that map straight onto a config flag, with the default the
+	// patch uses when the key is missing.
+	struct FlagSwitch
+	{
+		const char* key;
+		bool fallback;
+		bool Ui::*value;
+	};
+
+	// The Setup tab's options.
+	constexpr FlagSwitch kOptionFlags[] = {
+		{ "isfriendsonly", true, &Ui::friendsOnly },
+		{ "autoinstallmods", false, &Ui::autoInstallMods },
+		{ "autoinject", false, &Ui::autoInject },
+		{ "autoupdate", false, &Ui::autoUpdate },
+	};
+
+	// The categories a profile write covers. Calling cards and career stats
+	// are switches too, but they live in unlock_custom (see withExtras).
+	constexpr FlagSwitch kCategoryFlags[] = {
+		{ "unlock_items", true, &Ui::writeItems },
+		{ "unlock_levels", true, &Ui::writeLevels },
+		{ "unlock_pro", true, &Ui::writePro },
+		{ "unlock_bits", true, &Ui::writeBits },
+		{ "unlock_music", true, &Ui::writeMusic },
+	};
+
+	std::string configName()
+	{
+		return ui.config.get("playername", kDefaultPlayerName);
+	}
+
 	void adoptConfig()
 	{
 		ui.unlockAll = ui.config.flag("unlockall", false);
-		ui.friendsOnly = ui.config.flag("isfriendsonly", true);
-		ui.autoInstallMods = ui.config.flag("autoinstallmods", false);
-		ui.autoInject = ui.config.flag("autoinject", false);
-		ui.autoUpdate = ui.config.flag("autoupdate", false);
-		ui.hotkey = ui.config.vkey("unlockallkey", 0x79);
-		ui.writeItems = ui.config.flag("unlock_items", true);
-		ui.writeLevels = ui.config.flag("unlock_levels", true);
-		ui.writePro = ui.config.flag("unlock_pro", true);
-		ui.writeBits = ui.config.flag("unlock_bits", true);
-		ui.writeMusic = ui.config.flag("unlock_music", true);
-		ui.writeCards = customHasCards(ui.config.get("unlock_custom"));
-		ui.fakeHistory = customHasHistory(ui.config.get("unlock_custom"));
+		for (const FlagSwitch& flag : kOptionFlags)
+		{
+			ui.*flag.value = ui.config.flag(flag.key, flag.fallback);
+		}
+		for (const FlagSwitch& flag : kCategoryFlags)
+		{
+			ui.*flag.value = ui.config.flag(flag.key, flag.fallback);
+		}
+		ui.hotkey = ui.config.vkey("unlockallkey", kDefaultHotkey);
+		const std::string custom = ui.config.get("unlock_custom");
+		ui.writeCards = customHasCards(custom);
+		ui.fakeHistory = customHasHistory(custom);
 		ui.lastModified = ui.config.modified();
+	}
+
+	// Puts the name and password from the config into their boxes.
+	void showConfigText()
+	{
+		SetWindowTextW(ui.nameField, widen(configName()).c_str());
+		SetWindowTextW(ui.passwordField, widen(ui.config.get("networkpassword")).c_str());
+	}
+
+	// Writes the profile-write selection: the category flags, then the
+	// owned blocks of unlock_custom.
+	void putSelection(cfg::Config& config)
+	{
+		for (const FlagSwitch& flag : kCategoryFlags)
+		{
+			config.setFlag(flag.key, ui.*flag.value);
+		}
+		config.set("unlock_custom",
+			withExtras(config.get("unlock_custom"), ui.writeCards, ui.fakeHistory));
+	}
+
+	// Saves an edited copy of the config and makes it the one the window
+	// shows. Every write starts from a fresh load, so keys the window does
+	// not know about - and edits made by hand - survive.
+	bool saveAndAdopt(cfg::Config& fresh)
+	{
+		if (!fresh.save())
+		{
+			return false;
+		}
+		ui.config = std::move(fresh);
+		ui.lastModified = ui.config.modified();
+		return true;
 	}
 
 	// The hero. Writes only its own keys, so it never commits a half-typed
@@ -2241,29 +1628,16 @@ namespace
 		fresh.setFlag("unlockall", ui.unlockAll);
 		if (ui.unlockAll)
 		{
-			ui.writeItems = true;
-			ui.writeLevels = true;
-			ui.writePro = true;
-			ui.writeBits = true;
-			ui.writeMusic = true;
+			for (const FlagSwitch& flag : kCategoryFlags)
+			{
+				ui.*flag.value = true;
+			}
 			ui.writeCards = true;
-			fresh.setFlag("unlock_items", true);
-			fresh.setFlag("unlock_levels", true);
-			fresh.setFlag("unlock_pro", true);
-			fresh.setFlag("unlock_bits", true);
-			fresh.setFlag("unlock_music", true);
 			ui.fakeHistory = true;
-			fresh.set("unlock_custom",
-				withExtras(fresh.get("unlock_custom"), true, true));
+			putSelection(fresh);
 			fresh.setFlag("unlockprofile", true);
 		}
-		if (!fresh.save())
-		{
-			return false;
-		}
-		ui.config = fresh;
-		ui.lastModified = ui.config.modified();
-		return true;
+		return saveAndAdopt(fresh);
 	}
 
 	bool writeEverything()
@@ -2280,74 +1654,67 @@ namespace
 			fresh.set("playername", name);
 		}
 		fresh.set("networkpassword", narrow(fieldText(ui.passwordField)));
-		fresh.setFlag("isfriendsonly", ui.friendsOnly);
-		fresh.setFlag("autoinstallmods", ui.autoInstallMods);
-		fresh.setFlag("autoinject", ui.autoInject);
-		fresh.setFlag("autoupdate", ui.autoUpdate);
+		for (const FlagSwitch& flag : kOptionFlags)
+		{
+			fresh.setFlag(flag.key, ui.*flag.value);
+		}
 		fresh.setFlag("unlockall", ui.unlockAll);
 		fresh.setVkey("unlockallkey", ui.hotkey);
-		fresh.setFlag("unlock_items", ui.writeItems);
-		fresh.setFlag("unlock_levels", ui.writeLevels);
-		fresh.setFlag("unlock_pro", ui.writePro);
-		fresh.setFlag("unlock_bits", ui.writeBits);
-		fresh.setFlag("unlock_music", ui.writeMusic);
-		fresh.set("unlock_custom",
-			withExtras(fresh.get("unlock_custom"), ui.writeCards, ui.fakeHistory));
-		if (!fresh.save())
-		{
-			return false;
-		}
-		ui.config = fresh;
-		ui.lastModified = ui.config.modified();
-		return true;
+		putSelection(fresh);
+		return saveAndAdopt(fresh);
+	}
+
+	// The name or password box differs from what the config holds.
+	bool textFieldsDirty()
+	{
+		return narrow(fieldText(ui.nameField)) != configName() ||
+			narrow(fieldText(ui.passwordField)) != ui.config.get("networkpassword");
 	}
 
 	bool hasUnsavedChanges()
 	{
-		if (narrow(fieldText(ui.nameField)) != ui.config.get("playername", "Unknown Soldier"))
+		if (textFieldsDirty())
 		{
 			return true;
 		}
-		if (narrow(fieldText(ui.passwordField)) != ui.config.get("networkpassword"))
+		for (const FlagSwitch& flag : kOptionFlags)
+		{
+			if (ui.*flag.value != ui.config.flag(flag.key, flag.fallback))
+			{
+				return true;
+			}
+		}
+		for (const FlagSwitch& flag : kCategoryFlags)
+		{
+			if (ui.*flag.value != ui.config.flag(flag.key, flag.fallback))
+			{
+				return true;
+			}
+		}
+		const std::string custom = ui.config.get("unlock_custom");
+		if (ui.writeCards != customHasCards(custom) ||
+			ui.fakeHistory != customHasHistory(custom))
 		{
 			return true;
 		}
-		if (ui.friendsOnly != ui.config.flag("isfriendsonly", true) ||
-			ui.autoInstallMods != ui.config.flag("autoinstallmods", false) ||
-			ui.autoInject != ui.config.flag("autoinject", false) ||
-			ui.autoUpdate != ui.config.flag("autoupdate", false) ||
-			ui.writeItems != ui.config.flag("unlock_items", true) ||
-			ui.writeLevels != ui.config.flag("unlock_levels", true) ||
-			ui.writePro != ui.config.flag("unlock_pro", true) ||
-			ui.writeBits != ui.config.flag("unlock_bits", true) ||
-			ui.writeMusic != ui.config.flag("unlock_music", true) ||
-			ui.writeCards != customHasCards(ui.config.get("unlock_custom")) ||
-			ui.fakeHistory != customHasHistory(ui.config.get("unlock_custom")))
-		{
-			return true;
-		}
-		return ui.hotkey != ui.config.vkey("unlockallkey", 0x79);
+		return ui.hotkey != ui.config.vkey("unlockallkey", kDefaultHotkey);
 	}
 
 	void reloadFromDisk()
 	{
 		const Stopwatch watch;
-		const bool textDirty =
-			narrow(fieldText(ui.nameField)) != ui.config.get("playername", "Unknown Soldier") ||
-			narrow(fieldText(ui.passwordField)) != ui.config.get("networkpassword");
+		const bool textDirty = textFieldsDirty();
 
 		cfg::Config fresh;
 		if (!fresh.load(ui.config.path()))
 		{
 			return;
 		}
-		ui.config = fresh;
+		ui.config = std::move(fresh);
 		adoptConfig();
 		if (!textDirty)
 		{
-			SetWindowTextW(ui.nameField,
-				widen(ui.config.get("playername", "Unknown Soldier")).c_str());
-			SetWindowTextW(ui.passwordField, widen(ui.config.get("networkpassword")).c_str());
+			showConfigText();
 		}
 		noteOk(L"Reloaded — the settings file changed on disk.", watch);
 	}
@@ -2374,7 +1741,7 @@ namespace
 		ui.injectWatch = Stopwatch{};
 		ui.injectWhenGameAppears = false;
 		refreshInjectLabel();
-		setStatus(L"Starting the patch inside the game…");
+		noteInfo(L"Starting the patch inside the game…");
 
 		const HANDLE thread = CreateThread(nullptr, 0, injectThread, nullptr, 0, nullptr);
 		if (!thread)
@@ -2407,7 +1774,7 @@ namespace
 		switch (ui.patch.state)
 		{
 		case inject::State::PatchLoaded:
-			setStatus(L"The patch is already running in the game.");
+			noteInfo(L"The patch is already running in the game.");
 			return;
 		case inject::State::PatchNotLoaded:
 			startInjection();
@@ -2486,13 +1853,12 @@ namespace
 
 		if (text.find(L"waiting for") != std::wstring::npos)
 		{
-			append(L"Patch: " + text, Result::Info, false, 0);
+			noteInfo(L"Patch: " + text);
 			return;
 		}
 		if (text.find(L"nothing new to write") != std::wstring::npos)
 		{
-			append(L"Patch: nothing new — these settings were already written",
-				Result::Info, false, 0);
+			noteInfo(L"Patch: nothing new — these settings were already written");
 			return;
 		}
 
@@ -2502,10 +1868,10 @@ namespace
 		{
 			_snwprintf(line, 219, L"Patch: %ls%d custom entries REFUSED — the tree "
 				L"rejected the path", where.c_str(), refused);
-			append(line, Result::Failed, false, 0);
+			noteFail(line);
 			if (const std::size_t at = text.find(L"first: "); at != std::wstring::npos)
 			{
-				append(L"    " + text.substr(at), Result::Info, false, 0);
+				noteInfo(L"    " + text.substr(at));
 			}
 			return;
 		}
@@ -2517,36 +1883,16 @@ namespace
 			numberBefore(text, L" at level"),
 			numberBefore(text, L" pro flags"),
 			numberBefore(text, L" unlock bytes"));
-		append(line, Result::Ok, false, 0);
+		noteOk(line);
 	}
 
 	// ---------------------------------------------------------------------
-	// Level and prestige
+	// Writes into the profile
 	//
-	// Both are ordinary playerstatslist entries, but nobody would find them:
-	// prestige is stored as `plevel`, not under any name containing the word.
-	// Indices differ per tree, so they follow the Zombies/Multiplayer/Campaign
-	// switch. hasprestiged does not exist in the zombies tree (-1 = skip).
+	// Everything below asks the running patch to write into the live stats
+	// tree: it puts entries in t7patch.conf and sets unlockprofile, and the
+	// patch reports back through t7patch.unlocks.log.
 	// ---------------------------------------------------------------------
-	struct RankStats
-	{
-		int rank;
-		int prestige;
-		int rankXp;
-		int hasPrestiged;
-	};
-
-	RankStats rankStatsFor(StatsTree tree)
-	{
-		switch (tree)
-		{
-		case StatsTree::Multiplayer:	return RankStats{ 641, 637, 642, 129 };
-		case StatsTree::Campaign:	return RankStats{ 303, 300, 304,  89 };
-		case StatsTree::Zombies:
-		default:			return RankStats{  23,  18,   2,  -1 };
-		}
-	}
-
 	// Every Apply on every tab reads its number through here.
 	//
 	// ES_NUMBER keeps the boxes to digits, which left empty, over-long and
@@ -2591,55 +1937,6 @@ namespace
 		return true;
 	}
 
-	// Sets one path in unlock_custom, replacing any entry already there for
-	// the same path instead of stacking another copy.
-	std::string withPath(const std::string& spec, const std::string& path,
-		unsigned long long value)
-	{
-		const std::string head = path + "=";
-
-		std::string out;
-		for (const std::string& entry : splitCustom(spec))
-		{
-			if (entry.compare(0, head.size(), head) == 0)
-			{
-				continue;   // replaced below
-			}
-			if (!out.empty())
-			{
-				out += "; ";
-			}
-			out += entry;
-		}
-		char entry[128]{};
-		snprintf(entry, sizeof(entry), "%s=%llu", path.c_str(), value);
-		if (!out.empty())
-		{
-			out += "; ";
-		}
-		return out + entry;
-	}
-
-	std::string withStat(const std::string& spec, int index, unsigned long long value)
-	{
-		char path[64]{};
-		snprintf(path, sizeof(path), "playerstatslist[%d]/statvalue", index);
-		return withPath(spec, path, value);
-	}
-
-	// Last-write time of a file, 0 when it is not there. Used to skip
-	// re-reading the patch's log on every tick when nothing has changed.
-	std::uint64_t fileStamp(const std::wstring& path)
-	{
-		WIN32_FILE_ATTRIBUTE_DATA info{};
-		if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info))
-		{
-			return 0;
-		}
-		return (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
-			info.ftLastWriteTime.dwLowDateTime;
-	}
-
 	// Arms the watchdog: if the patch logs nothing before this expires, the
 	// box says so rather than leaving a success line standing.
 	void expectPatchWrite()
@@ -2647,6 +1944,59 @@ namespace
 		ui.writeWatchArmed = true;
 		ui.writeWatch = Stopwatch{};
 		ui.writeWatchLog = ui.unlockLog;
+	}
+
+	// Writes only reach the profile through the running patch. Notes why
+	// `action` cannot go ahead when it is not running.
+	bool requirePatch(const std::wstring& action)
+	{
+		if (ui.patch.state == inject::State::PatchLoaded)
+		{
+			return true;
+		}
+		noteFail(action + L" — the patch is not running in the game.");
+		return false;
+	}
+
+	// A fresh copy of the config to edit; notes the failure when it cannot
+	// be read.
+	bool loadForEdit(cfg::Config& fresh, const Stopwatch& watch)
+	{
+		if (fresh.load(ui.config.path()))
+		{
+			return true;
+		}
+		noteFail(L"Could not read " + ui.config.path(), watch);
+		return false;
+	}
+
+	// Sets unlock_custom and the tree it targets, and asks for the write.
+	// Only the custom list should run: the category switches stay as they
+	// are, but a stat edit must not drag 256 item writes along with it.
+	void queueCustomWrite(cfg::Config& fresh, const std::string& custom, const char* statsMode)
+	{
+		fresh.set("unlock_custom", custom);
+		fresh.set("statsmode", statsMode);
+		fresh.setFlag("unlockprofile", true);
+	}
+
+	// Saves an edited copy and arms the watchdog for the patch's answer;
+	// notes the failure when the file cannot be written.
+	bool commitProfileWrite(cfg::Config& fresh, const Stopwatch& watch)
+	{
+		if (!saveAndAdopt(fresh))
+		{
+			noteFail(L"Could not write " + ui.config.path(), watch);
+			return false;
+		}
+		expectPatchWrite();
+		return true;
+	}
+
+	// "1 group" / "3 groups".
+	std::wstring groupCount(int count)
+	{
+		return std::to_wstring(count) + (count == 1 ? L" group" : L" groups");
 	}
 
 	// Lists what a profile write covers, one line per group, so the box says
@@ -2674,7 +2024,7 @@ namespace
 		{
 			if (group.on)
 			{
-				append(std::wstring(L"    ") + group.text, Result::Info, false, 0);
+				noteInfo(std::wstring(L"    ") + group.text);
 				++chosen;
 			}
 		}
@@ -2700,12 +2050,9 @@ namespace
 
 		expectPatchWrite();
 		const int chosen = noteSelection();
-		append(L"    DLC, maps, class slots and gobblegums — while the patch runs",
-			Result::Info, false, 0);
-		wchar_t summary[200]{};
-		_snwprintf(summary, 199, L"Unlock All on — %d group%ls into your profile, "
-			L"plus live ownership.", chosen, chosen == 1 ? L"" : L"s");
-		noteOk(summary, watch);
+		noteInfo(L"    DLC, maps, class slots and gobblegums — while the patch runs");
+		noteOk(L"Unlock All on — " + groupCount(chosen) +
+			L" into your profile, plus live ownership.", watch);
 	}
 
 	void onSaveClicked()
@@ -2723,45 +2070,32 @@ namespace
 	void onWriteProfileClicked()
 	{
 		const Stopwatch watch;
-		if (ui.patch.state != inject::State::PatchLoaded)
+		if (!requirePatch(L"Save to my profile"))
 		{
-			noteFail(L"Save to my profile — the patch is not running in the game.");
 			return;
 		}
-		if (!ui.writeItems && !ui.writeLevels && !ui.writePro && !ui.writeBits &&
-			!ui.writeMusic && !ui.writeCards && !ui.fakeHistory)
+		const bool anySelected = std::any_of(std::begin(kCategoryFlags), std::end(kCategoryFlags),
+			[](const FlagSwitch& flag) { return ui.*flag.value; });
+		if (!anySelected && !ui.writeCards && !ui.fakeHistory)
 		{
 			noteFail(L"Save to my profile — nothing is selected. Turn on a group first.");
 			return;
 		}
 
 		cfg::Config fresh;
-		if (!fresh.load(ui.config.path()))
+		if (!loadForEdit(fresh, watch))
 		{
-			noteFail(L"Could not read " + ui.config.path(), watch);
 			return;
 		}
-		fresh.setFlag("unlock_items", ui.writeItems);
-		fresh.setFlag("unlock_levels", ui.writeLevels);
-		fresh.setFlag("unlock_pro", ui.writePro);
-		fresh.setFlag("unlock_bits", ui.writeBits);
-		fresh.setFlag("unlock_music", ui.writeMusic);
-		fresh.set("unlock_custom",
-			withExtras(fresh.get("unlock_custom"), ui.writeCards, ui.fakeHistory));
+		putSelection(fresh);
 		fresh.setFlag("unlockprofile", true);
-		if (!fresh.save())
+		if (!commitProfileWrite(fresh, watch))
 		{
-			noteFail(L"Could not write " + ui.config.path(), watch);
 			return;
 		}
-		ui.config = fresh;
-		ui.lastModified = ui.config.modified();
-		expectPatchWrite();
 		const int chosen = noteSelection();
-		wchar_t summary[200]{};
-		_snwprintf(summary, 199, L"Writing %d group%ls into your profile — lands at "
-			L"the next menu refresh.", chosen, chosen == 1 ? L"" : L"s");
-		noteOk(summary, watch);
+		noteOk(L"Writing " + groupCount(chosen) +
+			L" into your profile — lands at the next menu refresh.", watch);
 	}
 
 	// Appends `playerstatslist[<index>]/statvalue=<value>` to unlock_custom
@@ -2781,43 +2115,28 @@ namespace
 		{
 			return;
 		}
-		if (ui.patch.state != inject::State::PatchLoaded)
+		if (!requirePatch(L"Apply"))
 		{
-			noteFail(L"Apply — the patch is not running in the game.");
 			return;
 		}
 
 		cfg::Config fresh;
-		if (!fresh.load(ui.config.path()))
+		if (!loadForEdit(fresh, watch))
 		{
-			noteFail(L"Could not read " + ui.config.path(), watch);
 			return;
 		}
-
-		// Replace any earlier value for this stat rather than stacking.
-		fresh.set("unlock_custom",
-			withStat(fresh.get("unlock_custom"), ui.statSelected, value));
-		// Target the tree whose names are on screen, so the index means
-		// what the list said it meant. The patch only writes a named mode
-		// into a tree that identifies as that mode.
-		fresh.set("statsmode", statsTreeKey());
-
-		// Only the custom list should run: the category switches stay as they
-		// are, but a stat edit must not drag 256 item writes along with it.
-		fresh.setFlag("unlockprofile", true);
-		if (!fresh.save())
+		// Replace any earlier value for this stat rather than stacking, and
+		// target the tree whose names are on screen, so the index means what
+		// the list said it meant. The patch only writes a named mode into a
+		// tree that identifies as that mode.
+		queueCustomWrite(fresh, withStat(fresh.get("unlock_custom"), ui.statSelected, value),
+			statsTreeKey());
+		if (!commitProfileWrite(fresh, watch))
 		{
-			noteFail(L"Could not write " + ui.config.path(), watch);
 			return;
 		}
-		ui.config = fresh;
-		ui.lastModified = ui.config.modified();
-
-		wchar_t message[200]{};
-		_snwprintf(message, 199, L"Set %ls to %llu — it lands the next time the "
-			L"menu refreshes.", statLabel(ui.statSelected).c_str(), value);
-		expectPatchWrite();
-		noteOk(message, watch);
+		noteOk(L"Set " + statLabel(ui.statSelected) + L" to " + std::to_wstring(value) +
+			L" — it lands the next time the menu refreshes.", watch);
 	}
 
 	// Writes rank, prestige and the XP that goes with them into the tree the
@@ -2832,16 +2151,14 @@ namespace
 			noteFail(L"Set level — type a level, a prestige, or both.");
 			return;
 		}
-		if (ui.patch.state != inject::State::PatchLoaded)
+		if (!requirePatch(L"Set level"))
 		{
-			noteFail(L"Set level — the patch is not running in the game.");
 			return;
 		}
 
 		cfg::Config fresh;
-		if (!fresh.load(ui.config.path()))
+		if (!loadForEdit(fresh, watch))
 		{
-			noteFail(L"Could not read " + ui.config.path(), watch);
 			return;
 		}
 
@@ -2861,7 +2178,7 @@ namespace
 			return;
 		}
 
-		const RankStats where = rankStatsFor(ui.statsTree);
+		const RankStats& where = treeInfo(ui.statsTree).rank;
 		std::string custom = fresh.get("unlock_custom");
 		std::wstring said;
 
@@ -2885,17 +2202,11 @@ namespace
 			said += L"prestige " + std::to_wstring(prestige);
 		}
 
-		fresh.set("unlock_custom", custom);
-		fresh.set("statsmode", statsTreeKey());
-		fresh.setFlag("unlockprofile", true);
-		if (!fresh.save())
+		queueCustomWrite(fresh, custom, statsTreeKey());
+		if (!commitProfileWrite(fresh, watch))
 		{
-			noteFail(L"Could not write " + ui.config.path(), watch);
 			return;
 		}
-		ui.config = fresh;
-		ui.lastModified = ui.config.modified();
-		expectPatchWrite();
 		noteOk(L"Setting " + said + L" in the " + statsTreeLabel(ui.statsTree) +
 			L" tree — lands at the next menu refresh.", watch);
 	}
@@ -2904,9 +2215,8 @@ namespace
 	void onMapApplyClicked()
 	{
 		const Stopwatch watch;
-		if (ui.patch.state != inject::State::PatchLoaded)
+		if (!requirePatch(L"Apply"))
 		{
-			noteFail(L"Apply — the patch is not running in the game.");
 			return;
 		}
 		unsigned long long value = 0;
@@ -2916,30 +2226,21 @@ namespace
 		}
 
 		cfg::Config fresh;
-		if (!fresh.load(ui.config.path()))
+		if (!loadForEdit(fresh, watch))
 		{
-			noteFail(L"Could not read " + ui.config.path(), watch);
 			return;
 		}
-		char path[96]{};
-		snprintf(path, sizeof(path), "playerstatsbymap[%d]/stats[%d]/statvalue",
-			ui.mapSelected, ui.mapStatSelected);
-		fresh.set("unlock_custom", withPath(fresh.get("unlock_custom"), path, value));
-		fresh.set("statsmode", "zm");   // per-map stats are zombies only
-		fresh.setFlag("unlockprofile", true);
-		if (!fresh.save())
+		const std::string path = "playerstatsbymap[" + std::to_string(ui.mapSelected) +
+			"]/stats[" + std::to_string(ui.mapStatSelected) + "]/statvalue";
+		// Per-map stats are zombies only.
+		queueCustomWrite(fresh, withPath(fresh.get("unlock_custom"), path, value), "zm");
+		if (!commitProfileWrite(fresh, watch))
 		{
-			noteFail(L"Could not write " + ui.config.path(), watch);
 			return;
 		}
-		ui.config = fresh;
-		ui.lastModified = ui.config.modified();
-		expectPatchWrite();
-
-		wchar_t message[220]{};
-		_snwprintf(message, 219, L"Set %ls %ls to %llu — lands at the next menu refresh.",
-			kZmMaps[ui.mapSelected].name, kZmMapStats[ui.mapStatSelected], value);
-		noteOk(message, watch);
+		noteOk(std::wstring(L"Set ") + kZmMaps[ui.mapSelected].name + L" " +
+			kZmMapStats[ui.mapStatSelected] + L" to " + std::to_wstring(value) +
+			L" — lands at the next menu refresh.", watch);
 	}
 
 	// Unlocks tab: liquid divinium. Writes kVialsPath into unlock_custom, the
@@ -2950,9 +2251,8 @@ namespace
 	void onVialsApplyClicked()
 	{
 		const Stopwatch watch;
-		if (ui.patch.state != inject::State::PatchLoaded)
+		if (!requirePatch(L"Liquid divinium"))
 		{
-			noteFail(L"Liquid divinium — the patch is not running in the game.");
 			return;
 		}
 		unsigned long long value = 0;
@@ -2963,30 +2263,20 @@ namespace
 		}
 
 		cfg::Config fresh;
-		if (!fresh.load(ui.config.path()))
+		if (!loadForEdit(fresh, watch))
 		{
-			noteFail(L"Could not read " + ui.config.path(), watch);
 			return;
 		}
-		fresh.set("unlock_custom",
-			withPath(fresh.get("unlock_custom"), kVialsPath, value));
-		fresh.set("statsmode", "zm");   // vialsowed only exists in the zm tree
-		fresh.setFlag("unlockprofile", true);
-		if (!fresh.save())
+		// vialsowed only exists in the zm tree.
+		queueCustomWrite(fresh, withPath(fresh.get("unlock_custom"), kVialsPath, value), "zm");
+		if (!commitProfileWrite(fresh, watch))
 		{
-			noteFail(L"Could not write " + ui.config.path(), watch);
 			return;
 		}
-		ui.config = fresh;
-		ui.lastModified = ui.config.modified();
-		expectPatchWrite();
-
-		wchar_t message[240]{};
-		_snwprintf(message, 239,
-			L"vialsowed set to %llu — lands at the next menu refresh. The stats target "
-			L"is now the zombies tree. The server owns the real balance and may "
-			L"clear it, so check the factory in game.", value);
-		noteOk(message, watch);
+		noteOk(L"vialsowed set to " + std::to_wstring(value) +
+			L" — lands at the next menu refresh. The stats target is now the zombies "
+			L"tree. The server owns the real balance and may clear it, so check the "
+			L"factory in game.", watch);
 	}
 
 	void onHotkeyClicked(const RECT& bounds)
@@ -3013,10 +2303,20 @@ namespace
 		if (choice > 0 && choice <= static_cast<int>(std::size(kHotkeys)))
 		{
 			ui.hotkey = kHotkeys[choice - 1].virtualKey;
-			setStatus(ui.hotkey == 0
+			noteInfo(ui.hotkey == 0
 				? L"Unlock All key cleared — press Save to apply."
 				: L"Unlock All key set to " + hotkeyName(ui.hotkey) +
 					L" — press Save to apply.");
+		}
+	}
+
+	void showTab(Tab tab)
+	{
+		ui.tab = tab;
+		layout();
+		if (tab == Tab::Stats)
+		{
+			refilterStats();
 		}
 	}
 
@@ -3028,19 +2328,12 @@ namespace
 		case IdTabUnlocks:
 		case IdTabStats:
 		case IdTabMaps:
-			ui.tab = widget.id == IdTabSetup ? Tab::Setup
-				: (widget.id == IdTabUnlocks ? Tab::Unlocks
-				: (widget.id == IdTabStats ? Tab::Stats : Tab::Maps));
 			ui.hovered = IdNone;
-			layout();
-			if (ui.tab == Tab::Stats)
-			{
-				refilterStats();
-			}
+			showTab(static_cast<Tab>(widget.id - IdTabSetup));
 			break;
 		case IdTree:
 		{
-			// Two halves: clicking one picks that list of names.
+			// One segment per tree: clicking one picks that list of names.
 			int wanted = static_cast<int>(ui.statsTree);
 			for (int seg = 0; seg < kStatsTreeCount; ++seg)
 			{
@@ -3056,7 +2349,7 @@ namespace
 				ui.statSelected = -1;
 				ui.statScroll = 0;
 				refilterStats();
-				setStatus(L"Showing " + statsTreeLabel(ui.statsTree) +
+				noteInfo(L"Showing " + statsTreeLabel(ui.statsTree) +
 					L" stat names — Apply writes into that tree.");
 			}
 			break;
@@ -3091,7 +2384,7 @@ namespace
 			{
 				*value = !*value;
 			}
-			setStatus(L"Changed — press Save to apply it.");
+			noteInfo(L"Changed — press Save to apply it.");
 			break;
 		case IdUnlock:
 			onUnlockClicked();
@@ -3112,27 +2405,26 @@ namespace
 			DestroyWindow(ui.window);
 			break;
 		default:
-			if (widget.id >= kMapRowBase && widget.id < kMapRowBase + 14)
+			if (isRow(widget.id, kMapRowBase, kMapCount))
 			{
 				ui.mapSelected = widget.id - kMapRowBase;
-				setStatus(std::wstring(L"Map: ") + kZmMaps[ui.mapSelected].name);
+				noteInfo(std::wstring(L"Map: ") + kZmMaps[ui.mapSelected].name);
 				break;
 			}
-			if (widget.id >= kMapStatRowBase && widget.id < kMapStatRowBase + 6)
+			if (isRow(widget.id, kMapStatRowBase, kMapStatCount))
 			{
 				ui.mapStatSelected = widget.id - kMapStatRowBase;
-				setStatus(std::wstring(L"Stat: ") + kZmMapStats[ui.mapStatSelected]);
+				noteInfo(std::wstring(L"Stat: ") + kZmMapStats[ui.mapStatSelected]);
 				break;
 			}
-			// Stat rows carry consecutive ids from kStatRowBase.
-			if (widget.id >= kStatRowBase && widget.id < kStatRowBase + kStatRows)
+			if (isRow(widget.id, kStatRowBase, kStatRows))
 			{
 				const int row = widget.id - kStatRowBase;
 				const int match = ui.statScroll + row;
 				if (match >= 0 && match < static_cast<int>(ui.statMatches.size()))
 				{
 					ui.statSelected = ui.statMatches[match];
-					setStatus(L"Stat picked — type a number and press Apply.");
+					noteInfo(L"Stat picked — type a number and press Apply.");
 				}
 			}
 			break;
@@ -3210,6 +2502,69 @@ namespace
 			static_cast<Gdiplus::REAL>(bounds.bottom - bounds.top));
 	}
 
+	// A hairline between groups.
+	void paintRule(Gdiplus::Graphics& graphics, const RECT& rule)
+	{
+		fillRect(graphics, rule, theme::line.color());
+	}
+
+	// The sunken box behind every text field, and behind the activity lines.
+	void paintFieldBox(Gdiplus::Graphics& graphics, const RECT& box)
+	{
+		const Gdiplus::RectF bounds = theme::toRectF(box);
+		const float radius = static_cast<float>(scale(8));
+		theme::fillRounded(graphics, bounds, radius, theme::field.color());
+		theme::strokeRounded(graphics, bounds, radius, theme::line.color());
+	}
+
+	// A list row: a selection band rather than a button - tinted when it is
+	// the chosen one, faint under the mouse, nothing otherwise.
+	void paintRowBand(Gdiplus::Graphics& graphics, const Gdiplus::RectF& bounds,
+		bool chosen, bool hot)
+	{
+		if (chosen || hot)
+		{
+			theme::fillRounded(graphics, bounds, static_cast<float>(scale(6)),
+				chosen ? theme::accent.color(38) : theme::surface.color());
+		}
+	}
+
+	const RECT& tabBounds(Tab tab)
+	{
+		const RECT* const tabs[kTabCount] = {
+			&ui.box.tabSetup, &ui.box.tabUnlocks, &ui.box.tabStats, &ui.box.tabMaps };
+		return *tabs[static_cast<int>(tab)];
+	}
+
+	// The ON/OFF pill at the right of the Unlock All hero.
+	RECT heroPill(const RECT& hero)
+	{
+		return RECT{ hero.right - scale(96), hero.top + scale(18),
+			hero.right - scale(24), hero.bottom - scale(18) };
+	}
+
+	// How a push button is drawn; both paint passes ask.
+	enum class ButtonLook
+	{
+		PatchLive,   // the inject button once the patch runs: outlined in green
+		Filled,      // a primary action that can be taken
+		Plain,
+	};
+
+	ButtonLook buttonLook(const Widget& widget)
+	{
+		if (widget.id == IdInject && ui.patch.state == inject::State::PatchLoaded)
+		{
+			return ButtonLook::PatchLive;
+		}
+		// Save only lights up when there is something to save.
+		if (widget.primary && !ui.injecting && !(widget.id == IdSave && !ui.unsavedCache))
+		{
+			return ButtonLook::Filled;
+		}
+		return ButtonLook::Plain;
+	}
+
 	void paintShapes(Gdiplus::Graphics& graphics, const RECT& client)
 	{
 		graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -3223,67 +2578,43 @@ namespace
 			theme::surface.color(150));
 		fillRect(graphics, RECT{ 0, ui.box.footerRule.bottom, client.right, client.bottom },
 			theme::surface.color(150));
-		fillRect(graphics, ui.box.headerRule, theme::line.color());
-		fillRect(graphics, ui.box.footerRule, theme::line.color());
+		paintRule(graphics, ui.box.headerRule);
+		paintRule(graphics, ui.box.footerRule);
 
 		// Active tab underline, as wide as its label.
-		const RECT& activeTab = ui.tab == Tab::Setup ? ui.box.tabSetup
-			: (ui.tab == Tab::Unlocks ? ui.box.tabUnlocks
-			: (ui.tab == Tab::Stats ? ui.box.tabStats : ui.box.tabMaps));
+		const RECT& activeTab = tabBounds(ui.tab);
 		const RECT underline{ activeTab.left, activeTab.bottom - scale(2),
 			activeTab.right - scale(12), activeTab.bottom };
 		fillRect(graphics, underline, theme::accent.color());
 
-		const bool unsaved = ui.unsavedCache;
-
 		if (ui.tab == Tab::Setup)
 		{
-			fillRect(graphics, ui.box.setupRule1, theme::line.color());
-			fillRect(graphics, ui.box.setupRule2, theme::line.color());
+			paintRule(graphics, ui.box.setupRule1);
+			paintRule(graphics, ui.box.setupRule2);
 			fillDot(graphics, ui.box.stateDot, patchColour().color());
-
-			for (const RECT& box : { ui.box.nameField, ui.box.passwordField })
-			{
-				const Gdiplus::RectF bounds = theme::toRectF(box);
-				theme::fillRounded(graphics, bounds, static_cast<float>(scale(8)),
-					theme::field.color());
-				theme::strokeRounded(graphics, bounds, static_cast<float>(scale(8)),
-					theme::line.color());
-			}
+			paintFieldBox(graphics, ui.box.nameField);
+			paintFieldBox(graphics, ui.box.passwordField);
 		}
 		else if (ui.tab == Tab::Unlocks)
 		{
-			fillRect(graphics, ui.box.unlockRule, theme::line.color());
-			fillRect(graphics, ui.box.vialsRule, theme::line.color());
-			const Gdiplus::RectF vials = theme::toRectF(ui.box.vialsField);
-			theme::fillRounded(graphics, vials, static_cast<float>(scale(8)),
-				theme::field.color());
-			theme::strokeRounded(graphics, vials, static_cast<float>(scale(8)),
-				theme::line.color());
+			paintRule(graphics, ui.box.unlockRule);
+			paintRule(graphics, ui.box.vialsRule);
+			paintFieldBox(graphics, ui.box.vialsField);
 		}
 		else if (ui.tab == Tab::Stats)
 		{
-			fillRect(graphics, ui.box.listRule, theme::line.color());
-			fillRect(graphics, ui.box.valueRule, theme::line.color());
-			fillRect(graphics, ui.box.rankRule, theme::line.color());
-			for (const RECT& box : { ui.box.searchField, ui.box.valueField,
-				ui.box.levelField, ui.box.prestigeField })
-			{
-				const Gdiplus::RectF bounds = theme::toRectF(box);
-				theme::fillRounded(graphics, bounds, static_cast<float>(scale(8)),
-					theme::field.color());
-				theme::strokeRounded(graphics, bounds, static_cast<float>(scale(8)),
-					theme::line.color());
-			}
+			paintRule(graphics, ui.box.listRule);
+			paintRule(graphics, ui.box.valueRule);
+			paintRule(graphics, ui.box.rankRule);
+			paintFieldBox(graphics, ui.box.searchField);
+			paintFieldBox(graphics, ui.box.valueField);
+			paintFieldBox(graphics, ui.box.levelField);
+			paintFieldBox(graphics, ui.box.prestigeField);
 		}
 		else if (ui.tab == Tab::Maps)
 		{
-			fillRect(graphics, ui.box.mapValueRule, theme::line.color());
-			const Gdiplus::RectF bounds = theme::toRectF(ui.box.mapValueField);
-			theme::fillRounded(graphics, bounds, static_cast<float>(scale(8)),
-				theme::field.color());
-			theme::strokeRounded(graphics, bounds, static_cast<float>(scale(8)),
-				theme::line.color());
+			paintRule(graphics, ui.box.mapValueRule);
+			paintFieldBox(graphics, ui.box.mapValueField);
 		}
 
 		for (const Widget& widget : ui.widgets)
@@ -3326,11 +2657,8 @@ namespace
 						(hot ? theme::accent : theme::line).color(), 1.5f);
 				}
 
-				const RECT pill{
-					widget.bounds.right - scale(96), widget.bounds.top + scale(18),
-					widget.bounds.right - scale(24), widget.bounds.bottom - scale(18) };
-				const Gdiplus::RectF pillBounds = theme::toRectF(pill);
-				theme::fillRounded(graphics, pillBounds, pillBounds.Height / 2.0f,
+				const Gdiplus::RectF pill = theme::toRectF(heroPill(widget.bounds));
+				theme::fillRounded(graphics, pill, pill.Height / 2.0f,
 					ui.unlockAll ? theme::accentDark.color(58) : theme::idle.color(110));
 				break;
 			}
@@ -3382,67 +2710,44 @@ namespace
 			}
 			case WidgetKind::Button:
 			{
-				// Maps tab rows: a selection band rather than a button.
-				if (widget.id >= kMapRowBase && widget.id < kMapRowBase + 14)
+				if (isRow(widget.id, kMapRowBase, kMapCount))
 				{
-					const bool chosen = widget.id - kMapRowBase == ui.mapSelected;
-					if (chosen || hot)
-					{
-						theme::fillRounded(graphics, bounds, static_cast<float>(scale(6)),
-							chosen ? theme::accent.color(38) : theme::surface.color());
-					}
+					paintRowBand(graphics, bounds, widget.id - kMapRowBase == ui.mapSelected, hot);
 					break;
 				}
-				if (widget.id >= kMapStatRowBase && widget.id < kMapStatRowBase + 6)
+				if (isRow(widget.id, kMapStatRowBase, kMapStatCount))
 				{
-					const bool chosen = widget.id - kMapStatRowBase == ui.mapStatSelected;
-					if (chosen || hot)
-					{
-						theme::fillRounded(graphics, bounds, static_cast<float>(scale(6)),
-							chosen ? theme::accent.color(38) : theme::surface.color());
-					}
+					paintRowBand(graphics, bounds,
+						widget.id - kMapStatRowBase == ui.mapStatSelected, hot);
 					break;
 				}
-
-				// Stat rows: a selection band rather than a button.
-				if (widget.id >= kStatRowBase && widget.id < kStatRowBase + kStatRows)
+				if (isRow(widget.id, kStatRowBase, kStatRows))
 				{
 					const int match = ui.statScroll + (widget.id - kStatRowBase);
-					if (match >= static_cast<int>(ui.statMatches.size()))
+					if (match < static_cast<int>(ui.statMatches.size()))
 					{
-						break;
-					}
-					const bool chosen = ui.statMatches[match] == ui.statSelected;
-					if (chosen || hot)
-					{
-						theme::fillRounded(graphics, bounds, static_cast<float>(scale(6)),
-							chosen ? theme::accent.color(38) : theme::surface.color());
+						paintRowBand(graphics, bounds, ui.statMatches[match] == ui.statSelected, hot);
 					}
 					break;
 				}
 
 				const float radius = static_cast<float>(scale(7));
-				const bool patchLive = widget.id == IdInject &&
-					ui.patch.state == inject::State::PatchLoaded;
-				// Save only lights up when there is something to save.
-				const bool filled = widget.primary && !ui.injecting &&
-					!(widget.id == IdSave && !unsaved);
-				if (patchLive)
+				switch (buttonLook(widget))
 				{
+				case ButtonLook::PatchLive:
 					theme::fillRounded(graphics, bounds, radius, theme::surface.color());
 					theme::strokeRounded(graphics, bounds, radius, theme::live.color(150));
-				}
-				else if (filled)
-				{
+					break;
+				case ButtonLook::Filled:
 					theme::fillRounded(graphics, bounds, radius,
 						(hot ? theme::accentHover : theme::accent).color(down ? 220 : 255));
-				}
-				else
-				{
+					break;
+				case ButtonLook::Plain:
 					theme::fillRounded(graphics, bounds, radius,
 						theme::surface.color(down ? 255 : 210));
 					theme::strokeRounded(graphics, bounds, radius,
 						(hot ? theme::textMuted : theme::line).color());
+					break;
 				}
 				break;
 			}
@@ -3453,39 +2758,24 @@ namespace
 		}
 
 		// The activity box: a sunken panel, so it reads as output rather
-		// than another control.
+		// than another control, with one dot per visible line coloured by
+		// how that action ended.
+		paintFieldBox(graphics, ui.box.activityBox);
+		const int total = static_cast<int>(ui.activity.size());
+		const int first = activityFirstVisible();
+		for (int row = 0; row < kActivityLines && first + row < total; ++row)
 		{
-			const Gdiplus::RectF bounds = theme::toRectF(ui.box.activityBox);
-			theme::fillRounded(graphics, bounds, static_cast<float>(scale(8)),
-				theme::field.color());
-			theme::strokeRounded(graphics, bounds, static_cast<float>(scale(8)),
-				theme::line.color());
-
-			// One dot per visible line, coloured by how that action ended.
-			const int total = static_cast<int>(ui.activity.size());
-			const int first = activityFirstVisible();
-			for (int row = 0; row < kActivityLines; ++row)
-			{
-				const int index = first + row;
-				if (index < 0 || index >= total)
-				{
-					continue;
-				}
-				const Activity& entry = ui.activity[static_cast<std::size_t>(index)];
-				const RECT& line = ui.box.activityLines[row];
-				const int middle = (line.top + line.bottom) / 2;
-				const RECT dot{ line.left + scale(12), middle - scale(3),
-					line.left + scale(18), middle + scale(3) };
-				fillDot(graphics, dot, activityColour(entry).color());
-			}
+			const Activity& entry = ui.activity[static_cast<std::size_t>(first + row)];
+			const RECT& line = ui.box.activityLines[row];
+			const int middle = (line.top + line.bottom) / 2;
+			const RECT dot{ line.left + scale(12), middle - scale(3),
+				line.left + scale(18), middle + scale(3) };
+			fillDot(graphics, dot, activityColour(entry).color());
 		}
-
 	}
 
 	void paintText(HDC dc)
 	{
-		const bool unsaved = ui.unsavedCache;
-
 		drawText(dc, L"T7 PATCH", ui.fontTitle, theme::text, ui.box.title,
 			DT_LEFT | DT_VCENTER | DT_SINGLELINE, 3);
 		if (ui.updateAvailable)
@@ -3507,11 +2797,8 @@ namespace
 			{
 				continue;
 			}
-			const bool active =
-				(widget.id == IdTabSetup && ui.tab == Tab::Setup) ||
-				(widget.id == IdTabUnlocks && ui.tab == Tab::Unlocks) ||
-				(widget.id == IdTabStats && ui.tab == Tab::Stats) ||
-				(widget.id == IdTabMaps && ui.tab == Tab::Maps);
+			const bool active = isRow(widget.id, IdTabSetup, kTabCount) &&
+				static_cast<Tab>(widget.id - IdTabSetup) == ui.tab;
 			RECT label = widget.bounds;
 			label.bottom -= scale(8);
 			drawText(dc, widget.label, ui.fontTab,
@@ -3555,15 +2842,12 @@ namespace
 		}
 		else if (ui.tab == Tab::Unlocks)
 		{
-			for (const Widget& widget : ui.widgets)
+			if (const Widget* hero = findWidget(IdUnlock))
 			{
-				if (widget.kind != WidgetKind::Hero)
-				{
-					continue;
-				}
+				const RECT& heroBounds = hero->bounds;
 				const theme::Rgb ink = ui.unlockAll ? theme::accentDark : theme::text;
 
-				RECT title = widget.bounds;
+				RECT title = heroBounds;
 				title.left += scale(20);
 				title.right -= scale(104);
 				title.top += scale(11);
@@ -3571,7 +2855,7 @@ namespace
 				drawText(dc, L"Unlock All", ui.fontHero, ink, title,
 					DT_LEFT | DT_VCENTER | DT_SINGLELINE, 1);
 
-				RECT subtitle = widget.bounds;
+				RECT subtitle = heroBounds;
 				subtitle.left += scale(20);
 				subtitle.right -= scale(104);
 				subtitle.top += scale(34);
@@ -3580,11 +2864,8 @@ namespace
 					L"Maxes every weapon, camo and item, and writes it into your profile",
 					ui.fontSub, ui.unlockAll ? theme::accentDark : theme::textMuted, subtitle);
 
-				const RECT pill{
-					widget.bounds.right - scale(96), widget.bounds.top + scale(18),
-					widget.bounds.right - scale(24), widget.bounds.bottom - scale(18) };
 				drawText(dc, ui.unlockAll ? L"ON" : L"OFF", ui.fontMicro,
-					ui.unlockAll ? theme::accentDark : theme::textMuted, pill,
+					ui.unlockAll ? theme::accentDark : theme::textMuted, heroPill(heroBounds),
 					DT_CENTER | DT_VCENTER | DT_SINGLELINE, 1);
 			}
 
@@ -3631,7 +2912,7 @@ namespace
 
 			wchar_t count[96]{};
 			if (ui.statMatches.size() == ui.commonStats.size() &&
-				fieldText(ui.searchField).empty())
+				GetWindowTextLengthW(ui.searchField) == 0)
 			{
 				_snwprintf(count, 95, L"common ones — type to search all %d",
 					statNameCount());
@@ -3716,14 +2997,14 @@ namespace
 			drawText(dc, L"Map", ui.fontLabel, theme::text, ui.box.mapListLabel);
 			drawText(dc, L"Stat", ui.fontLabel, theme::text, ui.box.mapStatListLabel);
 
-			for (int i = 0; i < 14; ++i)
+			for (int i = 0; i < kMapCount; ++i)
 			{
 				RECT row = ui.box.mapRows[i];
 				row.left += scale(12);
 				drawText(dc, kZmMaps[i].name, ui.fontBody,
 					i == ui.mapSelected ? theme::accent : theme::text, row);
 			}
-			for (int i = 0; i < 6; ++i)
+			for (int i = 0; i < kMapStatCount; ++i)
 			{
 				RECT row = ui.box.mapStatRows[i];
 				row.left += scale(12);
@@ -3765,22 +3046,21 @@ namespace
 			}
 			case WidgetKind::Button:
 			{
-				const bool patchLive = widget.id == IdInject &&
-					ui.patch.state == inject::State::PatchLoaded;
-				const bool filled = widget.primary && !ui.injecting &&
-					!(widget.id == IdSave && !unsaved);
 				theme::Rgb colour = theme::text;
-				if (patchLive)
+				switch (buttonLook(widget))
 				{
+				case ButtonLook::PatchLive:
 					colour = theme::live;
-				}
-				else if (filled)
-				{
+					break;
+				case ButtonLook::Filled:
 					colour = theme::accentDark;
-				}
-				else if (widget.id == IdSave)
-				{
-					colour = theme::textMuted;
+					break;
+				case ButtonLook::Plain:
+					if (widget.id == IdSave)
+					{
+						colour = theme::textMuted;
+					}
+					break;
 				}
 				drawText(dc, widget.label, ui.fontBody, colour, widget.bounds,
 					DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -3792,7 +3072,7 @@ namespace
 		}
 
 		drawText(dc, L"Unlock All key", ui.fontSub, theme::textMuted, ui.box.hotkeyLabel);
-		if (unsaved)
+		if (ui.unsavedCache)
 		{
 			drawText(dc, L"Unsaved changes", ui.fontSub, theme::accent, ui.box.unsaved,
 				DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
@@ -3802,10 +3082,10 @@ namespace
 		drawText(dc, L"Activity", ui.fontLabel, theme::textMuted, ui.box.activityLabel);
 		{
 			const int total = static_cast<int>(ui.activity.size());
+			const int first = activityFirstVisible();
 			if (total > kActivityLines)
 			{
 				wchar_t range[64]{};
-				const int first = activityFirstVisible();
 				_snwprintf(range, 63, L"%d-%d of %d", first + 1,
 					first + kActivityLines, total);
 				drawText(dc, range, ui.fontSub, theme::textFaint, ui.box.activityLabel,
@@ -3820,15 +3100,9 @@ namespace
 					ui.fontSub, theme::textFaint, empty);
 			}
 
-			const int first = activityFirstVisible();
-			for (int row = 0; row < kActivityLines; ++row)
+			for (int row = 0; row < kActivityLines && first + row < total; ++row)
 			{
-				const int index = first + row;
-				if (index < 0 || index >= total)
-				{
-					continue;
-				}
-				const Activity& entry = ui.activity[static_cast<std::size_t>(index)];
+				const Activity& entry = ui.activity[static_cast<std::size_t>(first + row)];
 				const RECT& line = ui.box.activityLines[row];
 
 				wchar_t clock[32]{};
@@ -3878,9 +3152,19 @@ namespace
 		const int width = dirty.right - dirty.left;
 		const int height = dirty.bottom - dirty.top;
 
+		if (!ui.backBuffer || ui.backBufferSize.cx != client.right ||
+			ui.backBufferSize.cy != client.bottom)
+		{
+			if (ui.backBuffer)
+			{
+				DeleteObject(ui.backBuffer);
+			}
+			ui.backBuffer = CreateCompatibleBitmap(dc, client.right, client.bottom);
+			ui.backBufferSize = SIZE{ client.right, client.bottom };
+		}
+
 		const HDC memory = CreateCompatibleDC(dc);
-		const HBITMAP bitmap = CreateCompatibleBitmap(dc, client.right, client.bottom);
-		const HGDIOBJ previous = SelectObject(memory, bitmap);
+		const HGDIOBJ previous = SelectObject(memory, ui.backBuffer);
 		IntersectClipRect(memory, dirty.left, dirty.top, dirty.right, dirty.bottom);
 		{
 			Gdiplus::Graphics graphics(memory);
@@ -3892,7 +3176,6 @@ namespace
 			memory, dirty.left, dirty.top, SRCCOPY);
 
 		SelectObject(memory, previous);
-		DeleteObject(bitmap);
 		DeleteDC(memory);
 		EndPaint(window, &ps);
 	}
@@ -3985,16 +3268,11 @@ namespace
 		{
 			return;
 		}
-		for (const Widget& widget : ui.widgets)
+		if (const Widget* widget = findWidget(id))
 		{
-			if (widget.id != id)
-			{
-				continue;
-			}
-			RECT bounds = widget.bounds;
+			RECT bounds = widget->bounds;
 			InflateRect(&bounds, scale(6), scale(6));   // room for the hover ring
 			InvalidateRect(ui.window, &bounds, FALSE);
-			return;
 		}
 	}
 
@@ -4039,39 +3317,23 @@ namespace
 			// lParam is in screen coordinates for the wheel.
 			POINT at{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 			ScreenToClient(window, &at);
-			const bool overBox = inside(ui.box.activityBox, at);
-			const int step = GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? 1 : -1;
+			const bool up = GET_WHEEL_DELTA_WPARAM(wParam) > 0;
 
-			if (overBox)
+			if (inside(ui.box.activityBox, at))
 			{
+				// Two lines a notch; up goes back in time.
 				const int total = static_cast<int>(ui.activity.size());
-				const int most = total > kActivityLines ? total - kActivityLines : 0;
-				ui.activityScroll += step * 2;
-				if (ui.activityScroll > most)
-				{
-					ui.activityScroll = most;
-				}
-				if (ui.activityScroll < 0)
-				{
-					ui.activityScroll = 0;
-				}
+				const int most = std::max(total - kActivityLines, 0);
+				ui.activityScroll = std::clamp(ui.activityScroll + (up ? 2 : -2), 0, most);
 				InvalidateRect(window, nullptr, FALSE);
 				return 0;
 			}
 
 			if (ui.tab == Tab::Stats)
 			{
-				const int delta = GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -3 : 3;
+				// Three rows a notch, never past the last full page.
 				const int last = static_cast<int>(ui.statMatches.size()) - kStatRows;
-				ui.statScroll += delta;
-				if (ui.statScroll > last)
-				{
-					ui.statScroll = last;
-				}
-				if (ui.statScroll < 0)
-				{
-					ui.statScroll = 0;
-				}
+				ui.statScroll = std::max(std::min(ui.statScroll + (up ? -3 : 3), last), 0);
 				InvalidateRect(window, nullptr, FALSE);
 			}
 			return 0;
@@ -4146,8 +3408,8 @@ namespace
 		}
 		case WM_INSTALL_DONE:
 		{
-			const std::unique_ptr<InstallResult> done(
-				reinterpret_cast<InstallResult*>(lParam));
+			const std::unique_ptr<update::InstallResult> done(
+				reinterpret_cast<update::InstallResult*>(lParam));
 			if (!done)
 			{
 				return 0;
@@ -4169,8 +3431,8 @@ namespace
 		}
 		case WM_UPDATE_DONE:
 		{
-			const std::unique_ptr<UpdateResult> found(
-				reinterpret_cast<UpdateResult*>(lParam));
+			const std::unique_ptr<update::CheckResult> found(
+				reinterpret_cast<update::CheckResult*>(lParam));
 			if (!found)
 			{
 				return 0;
@@ -4202,7 +3464,7 @@ namespace
 				{
 					append(L"Update available: " + found->latest + L" — installing it now.",
 						Result::Ok, true, found->ms);
-					startUpdateInstall();
+					update::startInstall(window, WM_INSTALL_DONE);
 				}
 				else
 				{
@@ -4268,7 +3530,7 @@ namespace
 			}
 
 			// A stat beats reading the whole file twice a second.
-			const std::uint64_t logStamp = fileStamp(ui.unlockLogPath);
+			const std::uint64_t logStamp = util::fileStamp(ui.unlockLogPath);
 			const bool logChanged = logStamp != ui.unlockLogStamp;
 			ui.unlockLogStamp = logStamp;
 			if (const std::wstring line = logChanged
@@ -4332,14 +3594,7 @@ namespace
 			}
 			if (wParam == VK_TAB)
 			{
-				ui.tab = ui.tab == Tab::Setup ? Tab::Unlocks
-					: (ui.tab == Tab::Unlocks ? Tab::Stats
-					: (ui.tab == Tab::Stats ? Tab::Maps : Tab::Setup));
-				layout();
-				if (ui.tab == Tab::Stats)
-				{
-					refilterStats();
-				}
+				showTab(static_cast<Tab>((static_cast<int>(ui.tab) + 1) % kTabCount));
 				InvalidateRect(window, nullptr, FALSE);
 				return 0;
 			}
@@ -4410,29 +3665,22 @@ namespace
 			(GetSystemMetrics(SM_CYSCREEN) - height) / 2,
 			width, height, SWP_NOZORDER);
 
-		const DWORD fieldStyle = WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL;
-		ui.nameField = CreateWindowExW(0, L"EDIT", L"", fieldStyle, 0, 0, 10, 10,
-			ui.window, reinterpret_cast<HMENU>(kEditName), instance, nullptr);
-		ui.passwordField = CreateWindowExW(0, L"EDIT", L"", fieldStyle, 0, 0, 10, 10,
-			ui.window, reinterpret_cast<HMENU>(kEditPassword), instance, nullptr);
-		ui.searchField = CreateWindowExW(0, L"EDIT", L"", fieldStyle, 0, 0, 10, 10,
-			ui.window, reinterpret_cast<HMENU>(kEditSearch), instance, nullptr);
-		ui.valueField = CreateWindowExW(0, L"EDIT", L"", fieldStyle | ES_NUMBER,
-			0, 0, 10, 10, ui.window, reinterpret_cast<HMENU>(kEditValue), instance, nullptr);
-		ui.levelField = CreateWindowExW(0, L"EDIT", L"", fieldStyle | ES_NUMBER,
-			0, 0, 10, 10, ui.window, reinterpret_cast<HMENU>(kEditLevel), instance, nullptr);
-		ui.prestigeField = CreateWindowExW(0, L"EDIT", L"", fieldStyle | ES_NUMBER,
-			0, 0, 10, 10, ui.window, reinterpret_cast<HMENU>(kEditPrestige), instance, nullptr);
-		ui.vialsField = CreateWindowExW(0, L"EDIT", L"", fieldStyle | ES_NUMBER,
-			0, 0, 10, 10, ui.window, reinterpret_cast<HMENU>(kEditVials), instance, nullptr);
-		SendMessageW(ui.vialsField, EM_SETLIMITTEXT, 3, 0);
-		SendMessageW(ui.levelField, EM_SETLIMITTEXT, 4, 0);
-		SendMessageW(ui.prestigeField, EM_SETLIMITTEXT, 3, 0);
-		SendMessageW(ui.searchField, EM_SETLIMITTEXT, 64, 0);
-		SendMessageW(ui.valueField, EM_SETLIMITTEXT, 10, 0);
-
-		SendMessageW(ui.nameField, EM_SETLIMITTEXT, 15, 0); // the patch's name buffer
-		SendMessageW(ui.passwordField, EM_SETLIMITTEXT, 1023, 0);
+		// The only real child controls. layout() places and shows them.
+		const auto createField = [&](int id, DWORD extraStyle, int maxLength)
+		{
+			const HWND field = CreateWindowExW(0, L"EDIT", L"",
+				WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | extraStyle, 0, 0, 10, 10,
+				ui.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+			SendMessageW(field, EM_SETLIMITTEXT, maxLength, 0);
+			return field;
+		};
+		ui.nameField = createField(kEditName, 0, 15);   // the patch's name buffer
+		ui.passwordField = createField(kEditPassword, 0, 1023);
+		ui.searchField = createField(kEditSearch, 0, 64);
+		ui.valueField = createField(kEditValue, ES_NUMBER, 10);
+		ui.levelField = createField(kEditLevel, ES_NUMBER, 4);
+		ui.prestigeField = createField(kEditPrestige, ES_NUMBER, 3);
+		ui.vialsField = createField(kEditVials, ES_NUMBER, 3);
 
 		layout();
 		SetTimer(ui.window, 1, 500, nullptr);
@@ -4450,39 +3698,39 @@ namespace
 			}
 		}
 
-		std::fwprintf(out, L"config          %ls\n", config.path().c_str());
-		std::fwprintf(out, L"exists          %ls\n", config.exists() ? L"true" : L"false");
-		std::fwprintf(out, L"playername      %ls\n",
-			widen(config.get("playername", "Unknown Soldier")).c_str());
-		std::fwprintf(out, L"isfriendsonly   %ls\n",
-			config.flag("isfriendsonly", true) ? L"true" : L"false");
-		std::fwprintf(out, L"autoinstallmods %ls\n",
-			config.flag("autoinstallmods", false) ? L"true" : L"false");
-		std::fwprintf(out, L"autoupdate      %ls\n",
-			config.flag("autoupdate", false) ? L"true" : L"false");
-		std::fwprintf(out, L"autoinject      %ls\n",
-			config.flag("autoinject", false) ? L"true" : L"false");
-		std::fwprintf(out, L"unlockall       %ls\n",
-			config.flag("unlockall", false) ? L"true" : L"false");
-		std::fwprintf(out, L"unlockprofile   %ls\n",
-			config.flag("unlockprofile", false) ? L"true" : L"false");
-		const int key = config.vkey("unlockallkey", 0x79);
-		std::fwprintf(out, L"unlockallkey    0x%02x (%ls)\n", key, hotkeyName(key).c_str());
-		std::fwprintf(out, L"write items     %ls\n",
-			config.flag("unlock_items", true) ? L"true" : L"false");
-		std::fwprintf(out, L"write levels    %ls\n",
-			config.flag("unlock_levels", true) ? L"true" : L"false");
-		std::fwprintf(out, L"write pro       %ls\n",
-			config.flag("unlock_pro", true) ? L"true" : L"false");
-		std::fwprintf(out, L"write bits      %ls\n",
-			config.flag("unlock_bits", true) ? L"true" : L"false");
-		std::fwprintf(out, L"write music     %ls\n",
-			config.flag("unlock_music", true) ? L"true" : L"false");
-		std::fwprintf(out, L"patch dll       %ls\n", ui.patchDll.c_str());
-		std::fwprintf(out, L"game pid        %lu\n", ui.patch.pid);
-		std::fwprintf(out, L"patch state     %ls\n", patchStateText().c_str());
-		std::fwprintf(out, L"game build      %ls\n", ui.patch.gate.build.c_str());
-		std::fwprintf(out, L"gate            %ls\n", ui.patch.gate.describe().c_str());
+		// Labels are padded to one column so the values line up.
+		const auto line = [&](const wchar_t* label, const std::wstring& value)
+		{
+			std::fwprintf(out, L"%-16ls%ls\n", label, value.c_str());
+		};
+		const auto flag = [&](const wchar_t* label, const char* key, bool fallback)
+		{
+			line(label, config.flag(key, fallback) ? L"true" : L"false");
+		};
+
+		line(L"config", config.path());
+		line(L"exists", config.exists() ? L"true" : L"false");
+		line(L"playername", widen(config.get("playername", kDefaultPlayerName)));
+		flag(L"isfriendsonly", "isfriendsonly", true);
+		flag(L"autoinstallmods", "autoinstallmods", false);
+		flag(L"autoupdate", "autoupdate", false);
+		flag(L"autoinject", "autoinject", false);
+		flag(L"unlockall", "unlockall", false);
+		flag(L"unlockprofile", "unlockprofile", false);
+		const int key = config.vkey("unlockallkey", kDefaultHotkey);
+		wchar_t keyText[16]{};
+		_snwprintf(keyText, 15, L"0x%02x", key);
+		line(L"unlockallkey", std::wstring(keyText) + L" (" + hotkeyName(key) + L")");
+		flag(L"write items", "unlock_items", true);
+		flag(L"write levels", "unlock_levels", true);
+		flag(L"write pro", "unlock_pro", true);
+		flag(L"write bits", "unlock_bits", true);
+		flag(L"write music", "unlock_music", true);
+		line(L"patch dll", ui.patchDll);
+		line(L"game pid", std::to_wstring(ui.patch.pid));
+		line(L"patch state", patchStateText());
+		line(L"game build", ui.patch.gate.build);
+		line(L"gate", ui.patch.gate.describe());
 		std::fflush(out);
 		return 0;
 	}
@@ -4499,11 +3747,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 		for (int i = 1; i < argumentCount; ++i)
 		{
 			const std::wstring argument = arguments[i];
-			if (argument == L"-print" || argument == L"--print" || argument == L"/print")
+			// -name, --name and /name all work.
+			const auto isSwitch = [&](const wchar_t* name)
+			{
+				return argument == std::wstring(L"-") + name ||
+					argument == std::wstring(L"--") + name ||
+					argument == std::wstring(L"/") + name;
+			};
+			if (isSwitch(L"print"))
 			{
 				printOnly = true;
 			}
-			else if (argument == L"-inject" || argument == L"--inject" || argument == L"/inject")
+			else if (isSwitch(L"inject"))
 			{
 				injectOnly = true;
 			}
@@ -4566,13 +3821,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 	}
 	refreshPatchStatus();
 	refreshInjectLabel();
-	SetWindowTextW(ui.nameField, widen(ui.config.get("playername", "Unknown Soldier")).c_str());
-	SetWindowTextW(ui.passwordField, widen(ui.config.get("networkpassword")).c_str());
+	showConfigText();
 	showVials();
-	sweepOldFiles();
-	setStatus(L"Settings file: " + ui.config.path());
-	setStatus(describeTarget());
-	startUpdateCheck();
+	update::sweepOldFiles();
+	noteInfo(L"Settings file: " + ui.config.path());
+	noteInfo(describeTarget());
+	update::startCheck(ui.window, WM_UPDATE_DONE, kVersionLabel);
 
 	ShowWindow(ui.window, SW_SHOW);
 	UpdateWindow(ui.window);
@@ -4585,9 +3839,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 	}
 
 	destroyFonts();
-	if (ui.fieldBrush)
+	for (const HGDIOBJ object : { static_cast<HGDIOBJ>(ui.fieldBrush),
+		static_cast<HGDIOBJ>(ui.backBuffer) })
 	{
-		DeleteObject(ui.fieldBrush);
+		if (object)
+		{
+			DeleteObject(object);
+		}
 	}
 	Gdiplus::GdiplusShutdown(gdiplusToken);
 	return 0;

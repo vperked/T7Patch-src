@@ -5,8 +5,8 @@ namespace Iat_hook_
 {
 	void** find(const char* function, HMODULE module);
 
-	uintptr_t detour_iat_ptr(const char* function, void* newfunction, HMODULE module = 0);
-};
+	uintptr_t detour_iat_ptr(const char* function, void* newfunction, HMODULE module = nullptr);
+}
 
 typedef BOOL(__fastcall* tLobbyMsgRW_PackageInt)(void* lobbyMsg, const char* key, int32_t* val);
 typedef BOOL(__fastcall* tLobbyMsgRW_PackageUChar)(void* lobbyMsg, const char* key, char* val);
@@ -37,7 +37,6 @@ public:
 	static char CustomName[16];
 	static __int64 Old_lobbymsgprints;
 	static __int64 CachedRetnAddy;
-	static __int64 CachedXUID;
 	static char requestOut[0x20000];
 	static char lobbyMsgCpy[0x50];
 	static bool IsFriendsOnly;
@@ -61,18 +60,12 @@ public:
 	static const char* GetUsernamePtr(INT64 a);
 	static const char* GetUsernameXUIDPtr(INT64 a, INT64 b);
 	static void SwapSteamAPIPointer(__int64 hLibrary, int vPointerIndex, void* CallFuncReplace);
-	template <typename Fn>
-	static void SwapSteamAPIPointer(__int64 hLibrary, int vPointerIndex, Fn* CallFuncReplace)
-	{
-		SwapSteamAPIPointer(hLibrary, vPointerIndex, reinterpret_cast<void*>(CallFuncReplace));
-	}
 	// Puts back what SwapSteamAPIPointer replaced. The saved original stays
 	// in SteamHAPIHooks, so a detour still running on another thread keeps
 	// finding the real function rather than itself.
 	static void RestoreSteamAPIPointer(__int64 hLibrary, int vPointerIndex);
 	static INT64 GetOriginalSteamPtr(__int64 hLibrary, int vtIndex);
 	static __int32 CL_SwitchState_Idle_Update(INT64 sw);
-	//static void SetThreadExceptions(PCONTEXT ThreadContext); // (Debug registers are now being watched, no bypass yet but protections and arxan evasion have been changed to stop relying on this)
 	static void ExceptHook(PEXCEPTION_RECORD ExceptionRecord, PCONTEXT ContextRecord);
 	static void InspectLM(PEXCEPTION_RECORD ExceptionRecord, PCONTEXT ContextRecord);
 	static int MSG_JoinParty_Package_Inspect(char* _this, char* lobbyMsg);

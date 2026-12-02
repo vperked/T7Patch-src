@@ -1,4 +1,5 @@
 #include "config.h"
+#include "util.h"
 
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
@@ -7,9 +8,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <tlhelp32.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cwctype>
 #include <fstream>
 #include <sstream>
@@ -18,26 +19,6 @@ namespace cfg
 {
 	namespace
 	{
-		const char* const kKnownKeys[] = {
-			"playername",
-			"isfriendsonly",
-			"autoinstallmods",
-			"unlockall",
-			"unlockprofile",
-			"unlock_items",
-			"unlock_levels",
-			"unlock_pro",
-			"unlock_bits",
-			"unlock_music",
-			"unlock_custom",
-			"gumcount",
-			"itemcount",
-			"unlock_level",
-			"unlock_upload",
-			"unlockallkey",
-			"networkpassword",
-		};
-
 		std::string trim(const std::string& text)
 		{
 			const auto first = text.find_first_not_of(" \t\r");
@@ -57,13 +38,6 @@ namespace cfg
 			}
 			const char lower = static_cast<char>(c | 0x20);
 			return base == 16 && lower >= 'a' && lower <= 'f';
-		}
-
-		bool fileExists(const std::wstring& path)
-		{
-			const DWORD attributes = GetFileAttributesW(path.c_str());
-			return attributes != INVALID_FILE_ATTRIBUTES &&
-				!(attributes & FILE_ATTRIBUTE_DIRECTORY);
 		}
 
 		bool directoryExists(const std::wstring& path)
@@ -100,12 +74,6 @@ namespace cfg
 			return path;
 		}
 
-		std::wstring parentOf(const std::wstring& path)
-		{
-			const auto slash = path.find_last_of(L"\\/");
-			return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
-		}
-
 		std::wstring registryString(HKEY root, const wchar_t* subKey, const wchar_t* name)
 		{
 			HKEY key = nullptr;
@@ -128,17 +96,6 @@ namespace cfg
 			return buffer;
 		}
 
-		std::wstring executableDirectory()
-		{
-			wchar_t buffer[MAX_PATH]{};
-			const DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
-			if (length == 0 || length >= MAX_PATH)
-			{
-				return {};
-			}
-			return parentOf(buffer);
-		}
-
 		std::wstring environmentPath(const wchar_t* name)
 		{
 			wchar_t buffer[MAX_PATH]{};
@@ -151,7 +108,7 @@ namespace cfg
 	{
 		path_ = path;
 		entries_.clear();
-		exists_ = fileExists(path);
+		exists_ = util::fileExists(path);
 		if (!exists_)
 		{
 			return true;
@@ -194,15 +151,13 @@ namespace cfg
 		// Only what we actually hold: appending a known key with an empty
 		// value would read back as 0 in the patch, where a missing key
 		// correctly falls back to its default.
-		const std::vector<Entry>& out = entries_;
-
 		std::ostringstream text;
-		for (const Entry& entry : out)
+		for (const Entry& entry : entries_)
 		{
 			text << entry.raw << '\n';
 		}
 
-		if (const std::wstring directory = parentOf(path_); !directory.empty())
+		if (const std::wstring directory = util::parentOf(path_); !directory.empty())
 		{
 			CreateDirectoryW(directory.c_str(), nullptr);
 		}
@@ -237,13 +192,7 @@ namespace cfg
 
 	std::uint64_t Config::modified() const
 	{
-		WIN32_FILE_ATTRIBUTE_DATA data{};
-		if (!GetFileAttributesExW(path_.c_str(), GetFileExInfoStandard, &data))
-		{
-			return 0;
-		}
-		return (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
-			data.ftLastWriteTime.dwLowDateTime;
+		return util::fileStamp(path_);
 	}
 
 	int Config::indexOf(const std::string& key) const
@@ -318,18 +267,10 @@ namespace cfg
 	void Config::set(const std::string& key, const std::string& value)
 	{
 		const int index = indexOf(key);
-		if (index >= 0)
-		{
-			entries_[index].value = value;
-			entries_[index].raw = key + "=" + value;
-			return;
-		}
-
-		Entry entry;
+		Entry& entry = index >= 0 ? entries_[index] : entries_.emplace_back();
 		entry.key = key;
 		entry.value = value;
 		entry.raw = key + "=" + value;
-		entries_.push_back(std::move(entry));
 	}
 
 	void Config::setFlag(const std::string& key, bool on)
@@ -356,7 +297,7 @@ namespace cfg
 		}
 
 		std::vector<std::wstring> candidates;
-		if (const std::wstring directory = executableDirectory(); !directory.empty())
+		if (const std::wstring directory = util::parentOf(util::exePath()); !directory.empty())
 		{
 			candidates.push_back(joinPath(directory, kConfigName));
 		}
@@ -378,7 +319,7 @@ namespace cfg
 
 		for (const std::wstring& candidate : candidates)
 		{
-			if (fileExists(candidate))
+			if (util::fileExists(candidate))
 			{
 				return tidyPath(candidate);
 			}
@@ -413,42 +354,6 @@ namespace cfg
 				last = line;
 			}
 		}
-		if (last.empty())
-		{
-			return {};
-		}
-
-		const int needed = MultiByteToWideChar(CP_UTF8, 0, last.c_str(),
-			static_cast<int>(last.size()), nullptr, 0);
-		std::wstring wide(static_cast<std::size_t>(needed), L'\0');
-		MultiByteToWideChar(CP_UTF8, 0, last.c_str(), static_cast<int>(last.size()),
-			wide.data(), needed);
-		return wide;
-	}
-
-	bool gameIsRunning()
-	{
-		const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-		if (snapshot == INVALID_HANDLE_VALUE)
-		{
-			return false;
-		}
-
-		PROCESSENTRY32W entry{};
-		entry.dwSize = sizeof(entry);
-		bool running = false;
-		if (Process32FirstW(snapshot, &entry))
-		{
-			do
-			{
-				if (_wcsicmp(entry.szExeFile, L"BlackOps3.exe") == 0)
-				{
-					running = true;
-					break;
-				}
-			} while (Process32NextW(snapshot, &entry));
-		}
-		CloseHandle(snapshot);
-		return running;
+		return util::widen(last);
 	}
 }

@@ -10,7 +10,6 @@
 
 namespace cfg
 {
-	// Keys the DLL understands, in the order it writes them.
 	inline constexpr const wchar_t* kConfigName = L"t7patch.conf";
 
 	struct Entry
@@ -57,8 +56,4 @@ namespace cfg
 	// Last non-empty line of a text file, or empty. Used to read back what
 	// the patch wrote into t7patch.unlocks.log.
 	std::wstring lastLineOf(const std::wstring& path);
-
-	// True while BlackOps3.exe is running, so the window can say whether a
-	// change applies now or at the next launch. Never opens the process.
-	bool gameIsRunning();
 }

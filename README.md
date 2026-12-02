@@ -187,6 +187,8 @@ gui/                    T7PatchSettings.exe, the settings window (C++/Win32)
   main.cpp              the whole window: layout, painting, hit testing
   config.cpp            t7patch.conf parsing, mirroring the DLL's parser
   inject.cpp            loads the patch and the readiness gate
+  update.cpp            GitHub update check and self-update install
+  util.cpp              small shared helpers (string conversion, paths, timing)
   StatNames.h           stat names in index order, generated from StatsKeys.h
 assets/                 app icon (make_icon.py generates it), resource files, dist readme
 third_party/minhook/    MinHook v1.3.4 (BSD-2-Clause)

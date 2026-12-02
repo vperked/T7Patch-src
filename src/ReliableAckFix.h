@@ -121,9 +121,9 @@ namespace reliable_ack_fix
 	}
 }
 
-// Enabled by default on every supported build. The fix only ever READS the two
-// counters off the client and drops the ring walk on a bad one (it never writes
-// through the offsets), and ApplyHooks runs only after the build is recognized,
+// Enabled by default (see SAFETY above: read-only, September build only).
+// The fix only ever READS the two counters off the client and drops the ring
+// walk on a bad one, and ApplyHooks runs only after the build is recognized,
 // so a default-on guard carries the same risk profile as every other hook here.
 // To ship without it, define T7_ENABLE_RELIABLEACK_FIX=0 in the build.
 #ifndef T7_ENABLE_RELIABLEACK_FIX
@@ -180,9 +180,9 @@ namespace reliable_ack_fix
 
 	// ---- ring size ------------------------------------------------------------
 	// The ring size (MAX_RELIABLE_COMMANDS), 128 on this build. Re-confirm it on
-	// any new build: the ring index is masked
-	// with (size - 1), so a value larger than the real ring re-opens the exact
-	// out-of-bounds this guard is meant to close.
+	// any new build: the ring index is masked with (size - 1), so a value larger
+	// than the real ring re-opens the exact out-of-bounds this guard is meant to
+	// close.
 	#ifndef T7_RELIABLEACK_MAX_RELIABLE_COMMANDS
 		#define T7_RELIABLEACK_MAX_RELIABLE_COMMANDS 128
 	#endif
@@ -191,10 +191,11 @@ namespace reliable_ack_fix
 	#endif
 
 	// ---- signature -----------------------------------------------------------
-	// VERIFY against the real function. On x64 the first two pointer args arrive
-	// in rcx/rdx regardless of extra parameters, so (client*, msg*) is read
-	// correctly even if the real function takes more. Two things still have to
-	// match the original or the hook is wrong:
+	// Verified on the September build (see PROVENANCE); re-verify on a new one.
+	// On x64 the first two pointer args arrive in rcx/rdx regardless of extra
+	// parameters, so (client*, msg*) is read correctly even if the real function
+	// takes more. Two things still have to match the original or the hook is
+	// wrong:
 	//   * the return type - void here. If the real function returns a value the
 	//     caller uses, change both the typedef and the detour to return it, and
 	//     return the engine's own "dropped / ignored this message" value on the
@@ -261,7 +262,7 @@ namespace reliable_ack_fix
 
 namespace reliable_ack_fix
 {
-	// Fix disabled: install nothing. ack_in_window above still compiles and is
+	// Fix disabled: install nothing. The pure checks above still compile and are
 	// still testable, so a unit test for the window logic can run in any build.
 	inline void InstallHooks() {}
 }
