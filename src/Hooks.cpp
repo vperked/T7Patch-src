@@ -467,6 +467,9 @@ namespace hooks {
 				packetType = MSG_ReadByte(&msg);
 			}
 
+			// `message` is the raw packet, not a msg_t: the game's own dispatcher
+			// (Sep RVA 0x143A620) builds a local msg_t from (message, messageSize)
+			// exactly as above, so every check below works on `msg`.
 			switch (packetType)
 			{
 			case 0x65: // cbuf
@@ -474,20 +477,17 @@ namespace hooks {
 				return 0;
 
 			case 0x66: // join request
-			{
-				const char* msgData = *(char**)(message + 8);
-				const __int32 msgSize = *(__int32*)(message + 0x1C);
-				const __int32 msgRead = *(__int32*)(message + 0x24);
-				// A wrong size leads to an error message; a zero msg_type_join_request to a crash.
-				if (msgSize - msgRead != 0x64 || !*(const __int32*)(msgData + msgRead))
-				{
-					return 0;
-				}
-				break;
-			}
+				// Always dropped, as ReadP2PPacket already does on the Steam
+				// path. The game hands these to its own join-request handler
+				// (Sep RVA 0xE71C20), not LobbyMsg_HandleIM, and a malformed one
+				// crashes it, so nothing here would be safe to forward. (This used
+				// to read msg_t fields off the raw packet: it dropped nearly every
+				// join request by accident, and dereferenced a pointer taken from
+				// the packet when the sender lined the bytes up.)
+				return 0;
 
-			case 0x68: // info request
-				if (Protection::CheckPendingInfoRequests(senderXuid, (msg_t*)message))
+			case 0x68: // info request / response
+				if (Protection::CheckPendingInfoRequests(senderXuid, &msg))
 				{
 					return 0;
 				}

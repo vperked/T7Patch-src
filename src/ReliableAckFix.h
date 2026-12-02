@@ -10,14 +10,15 @@
 // trusts the incoming acknowledge to decide which queued commands are still
 // outstanding, then walks its reliable-command ring from reliableAcknowledge+1 to
 // reliableSequence. The ring has maxReliableCommands slots and is indexed masked
-// (index & (maxReliableCommands - 1)). A client that reports an acknowledge ahead
-// of what the host actually sent, or so far behind that the gap exceeds the ring,
-// pushes that walk outside the buffer. The engine's own EXE_LOSTRELIABLECOMMANDS
-// drop is the upper-bound guard; the exploitable builds are the ones missing or
-// weakening the other side of the window.
+// (index & (maxReliableCommands - 1)). On receive the engine resets an
+// acknowledge that is a ring or more behind (reliableAcknowledge =
+// reliableSequence), but it measures that gap in signed 32 bits, so a hostile
+// acknowledge near INT_MIN wraps under the bound, is kept, and drives a
+// ~2-billion-iteration walk. An acknowledge AHEAD of the sequence is harmless:
+// the walk does not run, and the consumer's own tail resets it.
 //
-// The check below is the whole of the fix that can be written without the game:
-// clamp the trusted window to [host - ring, host]. Everything build-specific
+// The fix: in the consumer, re-measure the gap in 64 bits and apply the
+// engine's own reset to the one case its guard misses. Everything build-specific
 // (the function, the two offsets, the ring size) was read from the September
 // 2026 build; see PROVENANCE.
 //
@@ -28,16 +29,17 @@
 // every user and a guessed offset is not a bug that fails gracefully - it is a
 // crash on load for everyone. The guard installs on the SEPTEMBER build only
 // (InstallHooks gates on current_build) and only after the build is recognized
-// (dllmain bails on an unsupported build before ApplyHooks); the detour only
-// READS the counters and drops on a bad one, so it never writes through the
-// offsets. Re-verify the four values before trusting a new build, and see
+// (dllmain bails on an unsupported build before ApplyHooks). The detour writes
+// only the acknowledge, only in the INT_MIN-wrap case, and only the value the
+// engine itself writes there on receive. Re-verify the four values before
+// trusting a new build, and see
 // InstallHooks before extending the guard to February.
 //
 // PROVENANCE (filled 2026-12-01). All four values recovered from the live
 // September-2026 process dump (BlackOps3-20261201-181403.dmp; PE TimeDateStamp
 // 0x6A7B6355). The consumer is SV_UpdateServerCommandsToClient, void
 // __fastcall(client*, msg*), live at RVA 0x21FF100; its callers ignore the
-// return value, so the drop path's bare `return` is correct. The February RVA
+// return value. The February RVA
 // below is 0x21FF100 + 0x6C0 (the address sits in the September-shifted range
 // [SeptemberShiftStartRva, PrimaryCodeEndRva), so REBASE() subtracts 0x6C0 again
 // on September builds). Both field offsets and the ring size are cross-checked
@@ -86,19 +88,15 @@ namespace reliable_ack_fix
 		return true;
 	}
 
-	// The engine's own receive-side guard, replicated. It computes the gap as a
-	// SIGNED 32-bit subtraction and drops the client (EXE_LOSTRELIABLECOMMANDS)
-	// when it exceeds the ring. Modelled here with unsigned wrap so the
-	// two's-complement overflow matches the original asm exactly.
+	// The engine's own receive-side guard, replicated (Sep RVA 0x21F7D0A:
+	// `sub ecx, eax; cmp ecx, 0x80; jl keep` then `mov [client+0x5034], seq`).
+	// It computes the gap as a SIGNED 32-bit subtraction and, when it is a ring
+	// or more, resets reliableAcknowledge to reliableSequence. Modelled here with
+	// unsigned wrap so the two's-complement overflow matches the asm exactly.
 	//
-	// Why it matters: the detour does not need to pre-empt every out-of-window
-	// acknowledge, only the ones this guard MISSES. A plain gap wider than the
-	// ring (an honest client that fell too far behind) is caught here, so the
-	// engine drops it cleanly; stepping in front of that would leave the client
-	// neither served nor dropped - wedged. The one case the signed subtraction
-	// misses is a hostile acknowledge near INT_MIN, where the gap wraps back
-	// under the bound; ack_in_window catches that, and only that needs the
-	// detour's own drop.
+	// Why it matters: the detour only has to cover what this guard MISSES - a
+	// hostile acknowledge near INT_MIN, where the gap wraps back under the
+	// bound. Everything the guard does catch is already reset by the engine.
 	inline bool engine_guard_catches(std::int32_t reliableSequence,
 		std::int32_t reliableAcknowledge,
 		std::int32_t maxReliableCommands)
@@ -109,22 +107,34 @@ namespace reliable_ack_fix
 		return gap > maxReliableCommands;
 	}
 
-	// The detour's actual decision: drop the ring walk ourselves only when the
-	// acknowledge is out of window AND the engine's own guard would not catch
-	// it. Pure, so the unit test pins exactly what the live detour does.
+	// The detour's actual decision: step in only when the acknowledge is too far
+	// BEHIND the sequence for the ring (measured in 64 bits) AND the engine's own
+	// 32-bit guard would not catch it - i.e. the INT_MIN wrap. Pure, so the unit
+	// test pins exactly what the live detour does.
+	//
+	// An acknowledge AHEAD of the sequence is deliberately not caught. The ring
+	// walk (ack+1 .. seq) does not run for it and every ring index is masked, so
+	// it reads nothing out of bounds; and the original consumer's own tail sets
+	// reliableAcknowledge = reliableSequence, which is how a client that connects
+	// with a stale, higher acknowledge gets back in step. Stepping in front of
+	// that kept such a client from ever receiving reliable commands, so joining
+	// players hung until they timed out.
 	inline bool should_drop(std::int32_t reliableSequence,
 		std::int32_t reliableAcknowledge,
 		std::int32_t maxReliableCommands)
 	{
-		return !ack_in_window(reliableSequence, reliableAcknowledge, maxReliableCommands)
+		const bool tooFarBehind =
+			static_cast<std::int64_t>(reliableSequence) - reliableAcknowledge > maxReliableCommands;
+		return tooFarBehind
 			&& !engine_guard_catches(reliableSequence, reliableAcknowledge, maxReliableCommands);
 	}
 }
 
-// Enabled by default (see SAFETY above: read-only, September build only).
-// The fix only ever READS the two counters off the client and drops the ring
-// walk on a bad one, and ApplyHooks runs only after the build is recognized,
-// so a default-on guard carries the same risk profile as every other hook here.
+// Enabled by default (see SAFETY above: September build only). The fix reads
+// the two counters and, only in the INT_MIN-wrap case, writes the engine's own
+// reset value into the acknowledge; ApplyHooks runs only after the build is
+// recognized, so a default-on guard carries the same risk profile as every
+// other hook here.
 // To ship without it, define T7_ENABLE_RELIABLEACK_FIX=0 in the build.
 #ifndef T7_ENABLE_RELIABLEACK_FIX
 #define T7_ENABLE_RELIABLEACK_FIX 1
@@ -197,9 +207,7 @@ namespace reliable_ack_fix
 	// takes more. Two things still have to match the original or the hook is
 	// wrong:
 	//   * the return type - void here. If the real function returns a value the
-	//     caller uses, change both the typedef and the detour to return it, and
-	//     return the engine's own "dropped / ignored this message" value on the
-	//     reject path instead of a bare `return`.
+	//     caller uses, change both the typedef and the detour to return it.
 	//   * the calling convention - __fastcall here.
 	using tReliableAckConsumer = void(__fastcall*)(void* client, void* msg);
 	inline tReliableAckConsumer ReliableAckConsumer = nullptr;
@@ -208,31 +216,23 @@ namespace reliable_ack_fix
 	{
 		if (client)
 		{
-			const auto base = reinterpret_cast<const unsigned char*>(client);
+			const auto base = reinterpret_cast<unsigned char*>(client);
+			auto* const acknowledge =
+				reinterpret_cast<std::int32_t*>(base + T7_RELIABLEACK_OFF_ACKNOWLEDGE);
 			const std::int32_t reliableSequence =
 				*reinterpret_cast<const std::int32_t*>(base + T7_RELIABLEACK_OFF_SEQUENCE);
-			const std::int32_t reliableAcknowledge =
-				*reinterpret_cast<const std::int32_t*>(base + T7_RELIABLEACK_OFF_ACKNOWLEDGE);
 
-			if (should_drop(reliableSequence, reliableAcknowledge,
+			if (should_drop(reliableSequence, *acknowledge,
 				T7_RELIABLEACK_MAX_RELIABLE_COMMANDS))
 			{
-				// Only the case the engine's own guard misses (the INT_MIN
-				// overflow) reaches here: drop it, as the house rule in
-				// hkCL_ConnectionlessCMD already does with hostile input. Every
-				// over-ring acknowledge the engine DOES catch is left to the
-				// original below, so the engine drops that client cleanly
-				// instead of our returning early and wedging it.
-				//
-				// Alternative, once the offsets are VERIFIED and you would rather
-				// not desync honest-but-lagged clients: clamp instead of drop -
-				//   *reinterpret_cast<std::int32_t*>(
-				//       const_cast<unsigned char*>(base) + T7_RELIABLEACK_OFF_ACKNOWLEDGE)
-				//       = reliableSequence;
-				// then fall through to the original. Clamping WRITES through the
-				// offset, so only switch to it after the offset is confirmed - a
-				// wrong write is far worse than a wrong read.
-				return;
+				// Only the INT_MIN wrap the engine's own receive-side guard
+				// misses reaches here. Do what that guard does for every other
+				// over-ring acknowledge - reliableAcknowledge = reliableSequence
+				// (the same `mov [client+0x5034], seq` at Sep RVA 0x21F7D14) -
+				// and then let the original run. Returning early instead would
+				// skip the original's tail, which is what resynchronises the
+				// client, and leave it receiving nothing.
+				*acknowledge = reliableSequence;
 			}
 		}
 

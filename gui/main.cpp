@@ -94,8 +94,12 @@ namespace
 	// number without saying so.
 	constexpr unsigned long long kStatValueMax = 4294967295ull;
 	// The game's own progression caps, shown in the hint and enforced on Apply.
+	// Levels 1..55 live in `rank`. Past that is Prestige Master (prestige 11),
+	// whose levels 56..1000 live in `paragon_rank` as 0..944.
 	constexpr unsigned long long kMaxRank = 55;
-	constexpr unsigned long long kMaxPrestige = 10;
+	constexpr unsigned long long kMaxPrestige = 11;
+	constexpr unsigned long long kMaxLevel = 1000;
+	constexpr unsigned long long kMaxParagonRank = kMaxLevel - kMaxRank - 1;
 
 	// What the patch assumes when t7patch.conf does not say.
 	constexpr const char* kDefaultPlayerName = "Unknown Soldier";
@@ -117,14 +121,17 @@ namespace
 
 	// Level and prestige. Both are ordinary playerstatslist entries, but
 	// nobody would find them: prestige is stored as `plevel`, not under any
-	// name containing the word. Indices differ per tree. hasprestiged does
-	// not exist in the zombies tree (-1 = skip).
+	// name containing the word. Indices differ per tree; -1 = the tree has no
+	// such stat (zombies has no hasprestiged, campaign no Prestige Master
+	// levels).
 	struct RankStats
 	{
 		int rank;
 		int prestige;
 		int rankXp;
 		int hasPrestiged;
+		int paragonRank;
+		int paragonRankXp;
 	};
 
 	// Everything that differs between the three stats trees.
@@ -139,11 +146,11 @@ namespace
 
 	constexpr StatsTreeInfo kStatsTrees[] = {
 		{ L"Zombies", "zm", kZmStatNames, static_cast<int>(std::size(kZmStatNames)),
-			RankStats{ 23, 18, 2, -1 } },
+			RankStats{ 23, 18, 2, -1, 226, 227 } },
 		{ L"Multiplayer", "mp", kMpStatNames, static_cast<int>(std::size(kMpStatNames)),
-			RankStats{ 641, 637, 642, 129 } },
+			RankStats{ 641, 637, 642, 129, 611, 612 } },
 		{ L"Campaign", "cp", kCpStatNames, static_cast<int>(std::size(kCpStatNames)),
-			RankStats{ 303, 300, 304, 89 } },
+			RankStats{ 303, 300, 304, 89, -1, -1 } },
 	};
 
 	constexpr int kStatsTreeCount = static_cast<int>(std::size(kStatsTrees));
@@ -670,8 +677,9 @@ namespace
 
 	constexpr CommonStat kCommonStats[] = {
 		{ "rank",              L"Level",                 L"",           1, kMaxRank },
-		{ "plevel",            L"Prestige",              L"",           0, kMaxPrestige },
+		{ "plevel",            L"Prestige",              L"11 is Prestige Master", 0, kMaxPrestige },
 		{ "rankxp",            L"XP toward next level",  L"",           0, kStatValueMax },
+		{ "paragon_rank",      L"Prestige Master level", L"0 is level 56", 0, kMaxParagonRank },
 		{ "kills",             L"Kills",                 L"",           0, kStatValueMax },
 		{ "deaths",            L"Deaths",                L"",           0, kStatValueMax },
 		{ "headshots",         L"Headshots",             L"",           0, kStatValueMax },
@@ -2162,12 +2170,16 @@ namespace
 			return;
 		}
 
+		const RankStats& where = treeInfo(ui.statsTree).rank;
+		const bool hasParagon = where.paragonRank >= 0;
+
 		// Read and bound both boxes before writing either, so a bad prestige
 		// cannot leave a level half-applied.
 		unsigned long long level = 0;
 		unsigned long long prestige = 0;
+		const Bounds levelBounds{ 1, hasParagon ? kMaxLevel : kMaxRank };
 		if (!levelText.empty() &&
-			!readValue(ui.levelField, L"Level", boundsNamed("rank", kMaxRank), level))
+			!readValue(ui.levelField, L"Level", levelBounds, level))
 		{
 			return;
 		}
@@ -2178,17 +2190,35 @@ namespace
 			return;
 		}
 
-		const RankStats& where = treeInfo(ui.statsTree).rank;
+		// Levels past 55 only exist at Prestige Master, so they take it with
+		// them unless a different prestige was asked for, which cannot work.
+		const bool paragonLevel = level > kMaxRank;
+		if (paragonLevel)
+		{
+			if (!prestigeText.empty() && prestige != kMaxPrestige)
+			{
+				noteFail(L"Set level — levels above 55 need prestige 11 (Prestige Master).");
+				return;
+			}
+			prestige = kMaxPrestige;
+		}
+		const bool writePrestige = !prestigeText.empty() || paragonLevel;
+
 		std::string custom = fresh.get("unlock_custom");
 		std::wstring said;
 
 		if (!levelText.empty())
 		{
-			custom = withStat(custom, where.rank, level);
+			custom = withStat(custom, where.rank, std::min(level, kMaxRank));
 			custom = withStat(custom, where.rankXp, 0);   // start of that level
+			if (hasParagon)
+			{
+				custom = withStat(custom, where.paragonRank, paragonLevel ? level - kMaxRank - 1 : 0);
+				custom = withStat(custom, where.paragonRankXp, 0);
+			}
 			said = L"level " + std::to_wstring(level);
 		}
-		if (!prestigeText.empty())
+		if (writePrestige)
 		{
 			custom = withStat(custom, where.prestige, prestige);
 			if (where.hasPrestiged >= 0)

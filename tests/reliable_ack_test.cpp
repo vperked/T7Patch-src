@@ -179,10 +179,15 @@ int main()
 	// defers. The vulnerable window is only where the wrapped gap lands <= ring.
 	detour_defers(0, kI32Min + 1, kMax, "INT_MIN+1 - engine's wrap exceeds ring, so engine catches it");
 
-	// A tiny ahead-ack (ack > seq by a little): the engine's gap is negative so
-	// it does not catch it, and the ring walk would not iterate - but the ack is
-	// still forged, so dropping (not sending updates) is the safe choice.
-	detour_drops(10, 11, kMax, "one ahead - forged, detour drops");
+	// Acknowledge AHEAD of the sequence: the ring walk does not run, and the
+	// original consumer's tail resets reliableAcknowledge = reliableSequence.
+	// That reset is how a client joining with a stale, higher acknowledge gets
+	// in step, so the detour must leave these to the original. (Catching them
+	// left joining players receiving no reliable commands until they timed out.)
+	detour_defers(10, 11, kMax, "one ahead - harmless, original resyncs it");
+	detour_defers(0, 500, kMax, "joining client with a stale higher ack");
+	detour_defers(0, kI32Max, kMax, "INT_MAX ack vs zero sequence - walk does not run");
+	detour_defers(kI32Min, kI32Max, kMax, "INT_MIN seq, INT_MAX ack - walk does not run");
 
 	// INT_MAX gap: the subtraction overflows negative, so the engine misses it
 	// and the detour must drop.
