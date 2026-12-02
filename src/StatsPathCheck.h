@@ -1,0 +1,262 @@
+#pragma once
+
+// Checking a user-written `path=value` entry before anything is written.
+//
+// The live tree already refuses a path it does not have, so a wrong name only
+// ever cost a refused write. What it could not catch:
+//
+//   * a value that is not a number at all - std::atoi read "all" and "1e6" as
+//     0 and that 0 went into the stat,
+//   * a value wider than the member it lands in - DDL_WriteUInt takes one int
+//     and members are 1, 8, 16 or 32 bits, so `vialsowed=300` arrived with
+//     bits the member had nowhere to put,
+//   * an index that is not a number - "[x]" became [0] and "[-3]" became -3.
+//
+// The baked schema in StatsSchema.h carries every member's type, array length
+// and maximum, so all three are answerable here, with no game and no tree:
+// nothing in this header touches the process, which is also what makes it
+// testable on its own.
+
+#include "StatsSchema.h"
+
+#include <string>
+#include <vector>
+
+namespace stats_check
+{
+	// One component of a path: `name`, `name[7]` or `name[*]`.
+	struct PathStep
+	{
+		std::string name;
+		bool indexed = false;
+		bool wildcard = false;
+		int index = 0;
+	};
+
+	// Where a schema lives for one tree. Empty when there is nothing to check
+	// against, in which case the caller writes unchecked as it always did.
+	struct SchemaTables
+	{
+		const DdlMember* members = nullptr;
+		const DdlStruct* structs = nullptr;
+		int structCount = 0;
+
+		bool usable() const { return members && structs && structCount > 0; }
+	};
+
+	inline std::string trimmed(const std::string& text)
+	{
+		const auto first = text.find_first_not_of(" \t\r\n");
+		if (first == std::string::npos)
+		{
+			return {};
+		}
+		const auto last = text.find_last_not_of(" \t\r\n");
+		return text.substr(first, last - first + 1);
+	}
+
+	// A run of digits, no wider than `limit`. Anything else - a sign, a space
+	// inside, 1e6, an empty string - is refused rather than guessed at.
+	//
+	// The limit is checked before each digit lands rather than after the whole
+	// number is built, so there is no point at which an over-wide entry has
+	// wrapped: that is what the old code got wrong in the other direction,
+	// where std::atoi returned a saturated or negative number and the caller
+	// could not tell it from a real one. Leading zeros are skipped first, so
+	// the check bounds the value and not the typing: "0000000001" is 1.
+	inline bool ParseDigits(const std::string& text, unsigned long long limit,
+		unsigned long long& out)
+	{
+		if (text.empty())
+		{
+			return false;
+		}
+		std::size_t at = 0;
+		while (at + 1 < text.size() && text[at] == '0')
+		{
+			++at;
+		}
+		unsigned long long value = 0;
+		for (std::size_t i = at; i < text.size(); ++i)
+		{
+			const char c = text[i];
+			if (c < '0' || c > '9')
+			{
+				return false;
+			}
+			const unsigned long long digit = static_cast<unsigned>(c - '0');
+			if (value > (limit - digit) / 10)
+			{
+				return false;
+			}
+			value = value * 10 + digit;
+		}
+		out = value;
+		return true;
+	}
+
+	// `[7]`: digits and nothing else, so a typo is a refused entry rather than
+	// a write at some other index.
+	inline bool ParseIndex(const std::string& text, int& out)
+	{
+		unsigned long long value = 0;
+		if (!ParseDigits(text, 0x7FFFFFFFull, value))
+		{
+			return false;
+		}
+		out = static_cast<int>(value);
+		return true;
+	}
+
+	// The value side of `path=value`: digits that fit a uint32, which is the
+	// widest member the schema records a maximum for.
+	inline bool ParseValue(const std::string& text, unsigned int& out)
+	{
+		unsigned long long value = 0;
+		if (!ParseDigits(trimmed(text), 0xFFFFFFFFull, value))
+		{
+			return false;
+		}
+		out = static_cast<unsigned int>(value);
+		return true;
+	}
+
+	inline bool ParseStep(const std::string& text, PathStep& step)
+	{
+		const std::string body = trimmed(text);
+		if (body.empty())
+		{
+			return false;
+		}
+
+		const auto open = body.find('[');
+		if (open == std::string::npos)
+		{
+			step.name = body;
+			return true;
+		}
+		const auto close = body.find(']', open);
+		if (close == std::string::npos)
+		{
+			return false;
+		}
+
+		step.name = trimmed(body.substr(0, open));
+		const std::string inner = trimmed(body.substr(open + 1, close - open - 1));
+		step.indexed = true;
+		if (inner == "*")
+		{
+			step.wildcard = true;
+			return !step.name.empty();
+		}
+		if (!ParseIndex(inner, step.index))
+		{
+			return false;
+		}
+		return !step.name.empty();
+	}
+
+	// Splits `name/name[7]/name` into steps. False when a component does not
+	// parse or there is nothing left after the slashes.
+	inline bool ParsePath(const std::string& pathText, std::vector<PathStep>& out)
+	{
+		out.clear();
+		std::size_t from = 0;
+		while (from <= pathText.size())
+		{
+			const auto slash = pathText.find('/', from);
+			const std::string piece = pathText.substr(
+				from, slash == std::string::npos ? std::string::npos : slash - from);
+			from = (slash == std::string::npos) ? pathText.size() + 1 : slash + 1;
+			if (trimmed(piece).empty())
+			{
+				continue;
+			}
+			PathStep step;
+			if (!ParseStep(piece, step))
+			{
+				return false;
+			}
+			out.push_back(std::move(step));
+		}
+		return !out.empty();
+	}
+
+	// The leaf `steps` ends at, or nullptr with `why` set. Mirrors the walk the
+	// write itself does: a non-final step has to be a struct, an indexed step
+	// has to be an array, and an explicit index has to be inside it.
+	inline const DdlMember* ResolveSteps(const SchemaTables& schema,
+		const std::vector<PathStep>& steps, const char*& why)
+	{
+		if (!schema.usable() || steps.empty())
+		{
+			why = "nothing to resolve";
+			return nullptr;
+		}
+
+		const DdlStruct* current = &schema.structs[0];
+		const DdlMember* member = nullptr;
+
+		for (std::size_t position = 0; position < steps.size(); ++position)
+		{
+			const PathStep& step = steps[position];
+			member = nullptr;
+			for (int i = 0; i < current->memberCount; ++i)
+			{
+				const DdlMember& candidate = schema.members[current->firstMember + i];
+				if (candidate.name && step.name == candidate.name)
+				{
+					member = &candidate;
+					break;
+				}
+			}
+			if (!member)
+			{
+				why = "no such member in this tree";
+				return nullptr;
+			}
+			if (step.indexed)
+			{
+				if (member->count <= 1)
+				{
+					why = "not an array";
+					return nullptr;
+				}
+				if (!step.wildcard && step.index >= member->count)
+				{
+					why = "index past the end of the array";
+					return nullptr;
+				}
+			}
+
+			if (position + 1 == steps.size())
+			{
+				break;
+			}
+			if (member->type != 8 || member->structIndex < 0 ||
+				member->structIndex >= schema.structCount)
+			{
+				why = "not a struct, so nothing below it";
+				return nullptr;
+			}
+			current = &schema.structs[member->structIndex];
+		}
+
+		// Types a uint cannot land in at all. The rest are the user's own
+		// business: 64-bit and float members take the write unbounded, since
+		// the schema records no maximum for them.
+		if (member->type == 7 || member->type == 8 || member->type == 10)
+		{
+			why = "not a number";
+			return nullptr;
+		}
+		return member;
+	}
+
+	// True when `value` fits the member. A recorded maximum of 0 means the
+	// schema has no bound for that type, so nothing is claimed about it.
+	inline bool ValueFits(const DdlMember& member, unsigned int value)
+	{
+		return member.max == 0 || value <= member.max;
+	}
+}

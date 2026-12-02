@@ -88,6 +88,20 @@ believable accuracy, wins and losses add up to the games played. It is generated
 once and then kept, so saving again does not reroll it. Challenge and medal
 progress is left alone.
 
+**Liquid divinium** is the one box on this tab that probably will not work, and
+it is here so you can find out rather than wonder. There is no divinium balance
+in the stats tree at all — the number the game shows you comes from the
+Demonware loot service, where it sits next to loot XP and crypto keys, and
+nothing the patch writes reaches it. What the stats tree does have is
+`vialsowed`, an 8-bit zombies counter (0 to 255) that reads as vials the server
+still owes your account rather than vials you hold. Typing a number and pressing
+**Apply** writes that, switches the stats target to the zombies tree and asks
+for a profile write. The server may honour it, ignore it, or clear it at the
+next sync — check the factory in game. If you want gobblegums for certain, set
+`gumspin` in `t7patch.conf` instead: it replays a factory spin you have already
+made, which spends divinium you really have and leaves you really holding the
+gum.
+
 Writing to your profile needs the patch running, because the patch is the part
 that does the writing. The Activity box shows what the patch reported back.
 
@@ -174,6 +188,7 @@ gui/                    T7PatchSettings.exe, the settings window (C++/Win32)
   StatNames.h           stat names in index order, generated from StatsKeys.h
 assets/                 app icon (make_icon.py generates it), resource files, dist readme
 third_party/minhook/    MinHook v1.3.4 (BSD-2-Clause)
+tests/                  checks that run without the game (.\build.ps1 -Test)
 build.ps1               build script; writes the result to dist/
 dist/                   build output, ready to hand out (not tracked)
 T7Patch.slnx/.vcxproj   Visual Studio (MSVC) build
@@ -215,6 +230,16 @@ component may be `name`, `name[index]` or `name[*]`:
 unlock_custom=emblemstats/icons[*]/unlocked=1; playerstatslist[250]/statvalue=23605
 ```
 
+Every entry is checked against the baked schema (`src/StatsSchema.h`) before
+anything is written, by `src/StatsPathCheck.h`: the member has to exist in the
+tree being written, an index has to be inside its array, and the value has to
+be a number that fits the member'''s width. An entry that fails is skipped and
+named in `t7patch.unlocks.log` with the reason, rather than writing a
+truncated value or a silent 0 — `vialsowed=300` is refused because the member
+holds 8 bits, and `playerstatslist[641]/statvalue=all` is refused rather than
+read as 0. The same caps are enforced in the settings window, so a box there
+cannot offer a number the write would reject.
+
 ## Stats mode
 
 The profile writer (`unlockprofile`, `unlock_custom`) and the stats dump
@@ -250,6 +275,19 @@ Anything else in the file counts as `auto`. The tree layouts and stat names
 ```powershell
 .\build.ps1 -NoGui   # DLL only
 ```
+
+```powershell
+.\build.ps1 -Test    # run the checks in tests\ first, then build
+```
+
+`-Test` compiles and runs `tests\stats_path_check_test.cpp`, which
+exercises `src\StatsPathCheck.h` against the baked schema: that header needs no
+game, so the checks run on the spot. They go first and a failure throws, so a
+broken check cannot be built past. Most of the cases are there to keep the paths
+the patch itself writes — calling cards, stat edits, rank setting, per-map
+stats, liquid divinium — accepted, because a check that wrongly refuses one of
+those breaks a working feature with nothing but a line in the log to show for
+it.
 
 `dist\` is what you hand out: the two binaries, a short readme and the MinHook
 licence. Both binaries carry the app icon and file version info, which

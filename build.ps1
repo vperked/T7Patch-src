@@ -10,6 +10,7 @@
 #                                  dist\README.txt, dist\LICENSE-MinHook.txt
 #   .\build.ps1 -Zip            -> also dist\T7Patch-<version>.zip
 #   .\build.ps1 -NoGui          -> skip the settings window
+#   .\build.ps1 -Test           -> also run the checks in tests\ first
 #   .\build.ps1 -Load          -> bump the version, build, commit, push and
 #                                  publish a GitHub release of the result
 #   .\build.ps1 -Output C:\x.dll  (custom paths skip the dist packaging)
@@ -20,6 +21,7 @@ param(
     [string]$Output = "dist\T7Patch.dll",
     [string]$GuiOutput = "dist\T7PatchSettings.exe",
     [switch]$NoGui,
+    [switch]$Test,
     [switch]$Zip,
     [switch]$Load
 )
@@ -30,6 +32,28 @@ Set-Location $PSScriptRoot
 foreach ($tool in "gcc", "g++") {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
         throw "'$tool' was not found on PATH."
+    }
+}
+
+# --- -Test: the checks that need no game ---------------------------------------
+# The headers under test are deliberately free of the game - StatsPathCheck.h
+# needs only the baked schema, ReliableAckFix.h's ack_in_window is pure
+# arithmetic - so they compile and run right here. Every tests\*_test.cpp is a
+# self-contained program with its own main; each is built and run in turn.
+#
+# Before the binaries, not after: a broken check is worth knowing about in
+# seconds rather than at the end of a full build, and a failure throws, so there
+# is no way to build past it and ship the result.
+if ($Test) {
+    New-Item -ItemType Directory -Force "build" | Out-Null
+    $testSources = Get-ChildItem "tests\*_test.cpp" | Sort-Object Name
+    if (-not $testSources) { throw "-Test: no tests\*_test.cpp found." }
+    foreach ($testSource in $testSources) {
+        $testExe = "build\$($testSource.BaseName).exe"
+        & g++ "-std=c++20" "-O2" "-Wall" "-Isrc" $testSource.FullName "-o" $testExe
+        if ($LASTEXITCODE -ne 0) { throw "g++ (tests) failed on $($testSource.Name) ($LASTEXITCODE)" }
+        & ".\$testExe"
+        if ($LASTEXITCODE -ne 0) { throw "tests failed ($($testSource.Name)) - nothing was built." }
     }
 }
 

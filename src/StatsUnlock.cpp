@@ -3,6 +3,7 @@
 #include "StatsKeys.h"
 #include "ReportLog.h"
 #include "StatsDdl.h"
+#include "StatsPathCheck.h"
 
 #include <atomic>
 #include <vector>
@@ -31,6 +32,12 @@ namespace
 	using stats_ddl::Cursor;
 	using stats_ddl::Index;
 	using stats_ddl::Name;
+
+	// The path checks live in StatsPathCheck.h: pure, schema-only, and so
+	// testable without a game attached.
+	using stats_check::PathStep;
+	using stats_check::SchemaTables;
+	using stats_check::trimmed;
 
 	SRWLOCK g_selectionLock = SRWLOCK_INIT;
 	stats_unlock::Selection g_selection;
@@ -116,62 +123,32 @@ namespace
 		return writeLeaf(context, leaf, value);
 	}
 
-	// One component of a user-written path: `name`, `name[7]` or `name[*]`.
-	struct PathStep
+	// Tree -> tables: the only part of the checking that has to know about
+	// stats_ddl, which is why it stayed here rather than moving to the header.
+	bool schemaFor(stats_ddl::Tree tree, SchemaTables& out)
 	{
-		std::string name;
-		bool indexed = false;
-		bool wildcard = false;
-		int index = 0;
-	};
-
-	std::string trimmed(const std::string& text)
-	{
-		const auto first = text.find_first_not_of(" \t\r\n");
-		if (first == std::string::npos)
+		switch (tree)
 		{
-			return {};
-		}
-		const auto last = text.find_last_not_of(" \t\r\n");
-		return text.substr(first, last - first + 1);
-	}
-
-	bool parseStep(const std::string& text, PathStep& step)
-	{
-		const std::string body = trimmed(text);
-		if (body.empty())
-		{
-			return false;
-		}
-
-		const auto open = body.find('[');
-		if (open == std::string::npos)
-		{
-			step.name = body;
+		case stats_ddl::Tree::Mp:
+			out = { kMpMembers, kMpStructs, static_cast<int>(std::size(kMpStructs)) };
 			return true;
+		case stats_ddl::Tree::Zm:
+			out = { kZmMembers, kZmStructs, static_cast<int>(std::size(kZmStructs)) };
+			return true;
+#ifdef T7_HAVE_CP_SCHEMA
+		case stats_ddl::Tree::Cp:
+			out = { kCpMembers, kCpStructs, static_cast<int>(std::size(kCpStructs)) };
+			return true;
+#endif
+		default:
+			return false;   // Auto: no schema to check against, so let it pass
 		}
-		const auto close = body.find(']', open);
-		if (close == std::string::npos)
-		{
-			return false;
-		}
-
-		step.name = trimmed(body.substr(0, open));
-		const std::string inner = trimmed(body.substr(open + 1, close - open - 1));
-		step.indexed = true;
-		if (inner == "*")
-		{
-			step.wildcard = true;
-			return !step.name.empty();
-		}
-		step.index = std::atoi(inner.c_str());
-		return !step.name.empty();
 	}
 
 	// Walks `steps` from `parent`, writing `value` at the end. A wildcard step
 	// repeats until the array runs out, which is also what bounds it.
 	int applyPath(void* context, void* parent, const std::vector<PathStep>& steps,
-		std::size_t position, int value)
+		std::size_t position, unsigned int value)
 	{
 		if (position >= steps.size())
 		{
@@ -186,7 +163,13 @@ namespace
 		{
 			if (last)
 			{
-				DDL_WriteUInt(cursor.get(), context, value);
+				// Through writeLeaf, not DDL_WriteUInt: the frontend may read
+				// the stable context rather than the writer's one, so a custom
+				// entry has to reach both copies for the same reason the
+				// categories do. Writing only the live context left every
+				// stat edit, rank set, calling card and divinium write showing
+				// the old value in a menu that had read the other copy.
+				writeLeaf(context, cursor, static_cast<int>(value));
 				++writes;
 			}
 			else
@@ -235,8 +218,11 @@ namespace
 	// that parsed but wrote nothing (a path the tree refused), so "0 custom
 	// writes" can be told apart from "no custom entries".
 	int applyCustom(void* context, void* root, const std::string& spec,
-		std::string& firstBadEntry, std::string& firstEmptyEntry, int& emptyEntries)
+		stats_ddl::Tree tree, std::string& firstBadEntry,
+		std::string& firstEmptyEntry, int& emptyEntries)
 	{
+		SchemaTables schema;
+		const bool checked = schemaFor(tree, schema);
 		int writes = 0;
 		std::size_t start = 0;
 		while (start <= spec.size())
@@ -261,38 +247,53 @@ namespace
 			}
 
 			const std::string pathText = entry.substr(0, equals);
-			const int value = std::atoi(trimmed(entry.substr(equals + 1)).c_str());
-
-			std::vector<PathStep> steps;
-			bool ok = true;
-			std::size_t from = 0;
-			while (from <= pathText.size())
-			{
-				const auto slash = pathText.find('/', from);
-				const std::string piece = pathText.substr(
-					from, slash == std::string::npos ? std::string::npos : slash - from);
-				from = (slash == std::string::npos) ? pathText.size() + 1 : slash + 1;
-				if (trimmed(piece).empty())
-				{
-					continue;
-				}
-				PathStep step;
-				if (!parseStep(piece, step))
-				{
-					ok = false;
-					break;
-				}
-				steps.push_back(std::move(step));
-			}
-
-			if (!ok || steps.empty())
+			unsigned int value = 0;
+			if (!stats_check::ParseValue(entry.substr(equals + 1), value))
 			{
 				if (firstBadEntry.empty())
 				{
-					firstBadEntry = entry;
+					firstBadEntry = entry + " (value is not a number 0..4294967295)";
 				}
 				continue;
 			}
+
+			std::vector<PathStep> steps;
+			if (!stats_check::ParsePath(pathText, steps))
+			{
+				if (firstBadEntry.empty())
+				{
+					firstBadEntry = entry + " (path does not parse)";
+				}
+				continue;
+			}
+			// Resolved against the schema before the tree is touched, so a bad
+			// index or an over-wide value is named rather than silently
+			// refused or written short.
+			if (checked)
+			{
+				const char* why = "";
+				const DdlMember* member = stats_check::ResolveSteps(schema, steps, why);
+				if (!member)
+				{
+					if (firstBadEntry.empty())
+					{
+						firstBadEntry = entry + " (" + why + ")";
+					}
+					continue;
+				}
+				if (!stats_check::ValueFits(*member, value))
+				{
+					if (firstBadEntry.empty())
+					{
+						char note[64]{};
+						snprintf(note, sizeof(note), " (over %u, the member's maximum)",
+							member->max);
+						firstBadEntry = entry + note;
+					}
+					continue;
+				}
+			}
+
 			const int entryWrites = applyPath(context, root, steps, 0, value);
 			if (entryWrites == 0)
 			{
@@ -459,7 +460,8 @@ namespace
 		std::string emptyEntry;
 		int emptyEntries = 0;
 		const int customWrites = chosen.custom.empty()
-			? 0 : applyCustom(context, root, chosen.custom, badEntry, emptyEntry, emptyEntries);
+			? 0 : applyCustom(context, root, chosen.custom, tree, badEntry, emptyEntry,
+				emptyEntries);
 
 		char message[512]{};
 		char emptyNote[160]{};
@@ -473,7 +475,7 @@ namespace
 			"%d custom writes%s%s%s%s",
 			rootSource, mode, stats_ddl::TreeName(tree), items, levels, chosen.weaponLevel, pros, bits, customWrites,
 			stable ? " (both contexts)" : "",
-			badEntry.empty() ? "" : ". Could not parse: ",
+			badEntry.empty() ? "" : ". Rejected: ",
 			badEntry.empty() ? "" : badEntry.c_str(),
 			emptyNote);
 		const bool wrote = items > 0 || levels > 0 || pros > 0 || bits > 0 || customWrites > 0;

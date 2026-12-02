@@ -29,6 +29,7 @@
 #endif
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <memory>
@@ -64,6 +65,31 @@ namespace
 	constexpr int kEditValue = 1004;
 	constexpr int kEditLevel = 1005;
 	constexpr int kEditPrestige = 1006;
+	constexpr int kEditVials = 1007;
+
+	// Liquid divinium.
+	//
+	// There is no divinium balance in the stats DDL. The count the game shows
+	// comes from the Demonware loot service, where it sits with loot_xp and
+	// crypto_keys as zb_vials, and nothing written into the stats tree reaches
+	// it. `vialsowed` is the only vial member the tree does have (zombies, 8
+	// bits, so 0..255) and it reads as vials the server still owes the account
+	// rather than a balance - the server may reconcile it away at the next
+	// sync. It is offered because it is the only reachable thing, not because
+	// it is known to work.
+	constexpr const char* kVialsPath = "vialsowed";
+	constexpr unsigned long long kVialsMax = 255;
+
+	// Every stat the editor writes lands in a `statvalue` member, which the
+	// baked schema records as a 32-bit uint (src/StatsSchema.h). That is the
+	// ceiling when the game itself has no tighter one, and it is also why the
+	// boxes cannot go through `long`: on Windows that is 32 bits signed, so
+	// wcstol saturated anything above 2147483647 and wrote the saturated
+	// number without saying so.
+	constexpr unsigned long long kStatValueMax = 4294967295ull;
+	// The game's own progression caps, shown in the hint and enforced on Apply.
+	constexpr unsigned long long kMaxRank = 55;
+	constexpr unsigned long long kMaxPrestige = 10;
 	constexpr UINT WM_INJECT_DONE = WM_APP + 1;
 	constexpr UINT WM_UPDATE_DONE = WM_APP + 2;
 	constexpr UINT WM_INSTALL_DONE = WM_APP + 3;
@@ -117,6 +143,7 @@ namespace
 		IdTree,        // which stats tree the names belong to
 		IdApplyStat,
 		IdSetRank,
+		IdVialsApply,
 		IdStatRow,     // + row offset, see kStatRowBase
 	};
 
@@ -236,6 +263,7 @@ namespace
 		// Unlocks
 		RECT heroHint{}, unlockRule{}, writeLabel{}, writeHint{};
 		RECT writeRows[7]{};
+		RECT vialsRule{}, vialsLabel{}, vialsField{}, vialsHint{};
 
 		// Stats editor
 		RECT statsIntro{}, searchLabel{}, searchField{}, treeChip{}, listRule{};
@@ -304,6 +332,7 @@ namespace
 		HWND valueField = nullptr;
 		HWND levelField = nullptr;
 		HWND prestigeField = nullptr;
+		HWND vialsField = nullptr;
 		StatsTree statsTree = StatsTree::Zombies;   // which name table is in use
 		int statScroll = 0;               // first visible match
 		int statSelected = -1;            // index into the name table
@@ -625,36 +654,41 @@ namespace
 	// With the search box empty this is the whole list. Type anything and
 	// the full table comes back.
 	// ---------------------------------------------------------------------
+	// `lowest`/`highest` are enforced on Apply and are what the hint prints,
+	// so the number on screen and the number allowed cannot drift apart.
+	// `note` is for anything a range cannot say, like the unit.
 	struct CommonStat
 	{
 		const char* raw;
 		const wchar_t* label;
-		const wchar_t* range;
+		const wchar_t* note;
+		unsigned long long lowest;
+		unsigned long long highest;
 	};
 
 	constexpr CommonStat kCommonStats[] = {
-		{ "rank",              L"Level",                 L"1 to 55" },
-		{ "plevel",            L"Prestige",              L"0 to 10" },
-		{ "rankxp",            L"XP toward next level",  L"" },
-		{ "kills",             L"Kills",                 L"" },
-		{ "deaths",            L"Deaths",                L"" },
-		{ "headshots",         L"Headshots",             L"" },
-		{ "assists",           L"Assists",               L"" },
-		{ "downs",             L"Downs",                 L"" },
-		{ "revives",           L"Revives",               L"" },
-		{ "wins",              L"Wins",                  L"" },
-		{ "losses",            L"Losses",                L"" },
-		{ "ties",              L"Ties",                  L"" },
-		{ "score",             L"Score",                 L"" },
-		{ "career_score",      L"Career score",          L"" },
-		{ "time_played_total", L"Time played",           L"in seconds" },
-		{ "killsconfirmed",    L"Kills confirmed",       L"" },
-		{ "captures",          L"Captures",              L"" },
-		{ "defends",           L"Defends",               L"" },
-		{ "suicides",          L"Suicides",              L"" },
-		{ "teamkills",         L"Team kills",            L"" },
-		{ "hits",              L"Shots hit",             L"" },
-		{ "misses",            L"Shots missed",          L"" },
+		{ "rank",              L"Level",                 L"",           1, kMaxRank },
+		{ "plevel",            L"Prestige",              L"",           0, kMaxPrestige },
+		{ "rankxp",            L"XP toward next level",  L"",           0, kStatValueMax },
+		{ "kills",             L"Kills",                 L"",           0, kStatValueMax },
+		{ "deaths",            L"Deaths",                L"",           0, kStatValueMax },
+		{ "headshots",         L"Headshots",             L"",           0, kStatValueMax },
+		{ "assists",           L"Assists",               L"",           0, kStatValueMax },
+		{ "downs",             L"Downs",                 L"",           0, kStatValueMax },
+		{ "revives",           L"Revives",               L"",           0, kStatValueMax },
+		{ "wins",              L"Wins",                  L"",           0, kStatValueMax },
+		{ "losses",            L"Losses",                L"",           0, kStatValueMax },
+		{ "ties",              L"Ties",                  L"",           0, kStatValueMax },
+		{ "score",             L"Score",                 L"",           0, kStatValueMax },
+		{ "career_score",      L"Career score",          L"",           0, kStatValueMax },
+		{ "time_played_total", L"Time played",           L"in seconds", 0, kStatValueMax },
+		{ "killsconfirmed",    L"Kills confirmed",       L"",           0, kStatValueMax },
+		{ "captures",          L"Captures",              L"",           0, kStatValueMax },
+		{ "defends",           L"Defends",               L"",           0, kStatValueMax },
+		{ "suicides",          L"Suicides",              L"",           0, kStatValueMax },
+		{ "teamkills",         L"Team kills",            L"",           0, kStatValueMax },
+		{ "hits",              L"Shots hit",             L"",           0, kStatValueMax },
+		{ "misses",            L"Shots missed",          L"",           0, kStatValueMax },
 	};
 
 	// The curated entry for a stat, or nullptr when it is not one of them.
@@ -673,6 +707,46 @@ namespace
 			}
 		}
 		return nullptr;
+	}
+
+	// The curated entry for a stat by its engine name, for the two the rank
+	// boxes write without the list being on them.
+	const CommonStat* commonNamed(const char* raw)
+	{
+		for (const CommonStat& entry : kCommonStats)
+		{
+			if (std::strcmp(entry.raw, raw) == 0)
+			{
+				return &entry;
+			}
+		}
+		return nullptr;
+	}
+
+	struct Bounds
+	{
+		unsigned long long lowest = 0;
+		unsigned long long highest = kStatValueMax;
+	};
+
+	// What Apply will accept for a stat: the game's cap where one is known,
+	// the member's own width otherwise.
+	Bounds boundsFor(int index)
+	{
+		if (const CommonStat* common = commonFor(index))
+		{
+			return Bounds{ common->lowest, common->highest };
+		}
+		return Bounds{};
+	}
+
+	Bounds boundsNamed(const char* raw, unsigned long long fallbackMax)
+	{
+		if (const CommonStat* common = commonNamed(raw))
+		{
+			return Bounds{ common->lowest, common->highest };
+		}
+		return Bounds{ 0, fallbackMax };
 	}
 
 	// Highest playerstatslist index the editor will offer by hand. The game
@@ -832,6 +906,12 @@ namespace
 			box.writeRows[i] = makeRect(kMargin, writeTops[i], 496, writeTops[i] + 20);
 		}
 
+		// One number on its own row, left of the profile write button.
+		box.vialsRule = makeRect(kMargin, 408, kRight, 409);
+		box.vialsLabel = makeRect(kMargin, 412, 152, 430);
+		box.vialsHint = makeRect(kMargin, 430, 152, 446);
+		box.vialsField = makeRect(156, 414, 236, 446);
+
 		// Stats editor: search, the pair of name tables, the list, one value.
 		box.statsIntro = makeRect(kMargin, 90, kRight, 108);
 		box.searchLabel = makeRect(kMargin, 112, kRight, 130);
@@ -914,6 +994,8 @@ namespace
 				ui.widgets.push_back({ rows[i], WidgetKind::Switch,
 					makeRect(528, writeTops[i] - 1, kRight, writeTops[i] + 21) });
 			}
+			ui.widgets.push_back({ IdVialsApply, WidgetKind::Button,
+				makeRect(244, 414, 340, 446), L"Apply" });
 			ui.widgets.push_back({ IdWriteProfile, WidgetKind::Button,
 				makeRect(392, 414, kRight, 446), L"Save to my profile" });
 		}
@@ -962,6 +1044,7 @@ namespace
 		{
 			const bool stats = ui.tab == Tab::Stats;
 			const bool maps = ui.tab == Tab::Maps;
+			const bool unlocks = ui.tab == Tab::Unlocks;
 			ShowWindow(ui.searchField, stats ? SW_SHOW : SW_HIDE);
 			ShowWindow(ui.levelField, stats ? SW_SHOW : SW_HIDE);
 			ShowWindow(ui.prestigeField, stats ? SW_SHOW : SW_HIDE);
@@ -987,6 +1070,13 @@ namespace
 				box.prestigeField.top + scale(7),
 				(box.prestigeField.right - box.prestigeField.left) - pad * 2,
 				(box.prestigeField.bottom - box.prestigeField.top) - scale(14), TRUE);
+			ShowWindow(ui.vialsField, unlocks ? SW_SHOW : SW_HIDE);
+			MoveWindow(ui.vialsField, box.vialsField.left + pad,
+				box.vialsField.top + scale(7),
+				(box.vialsField.right - box.vialsField.left) - pad * 2,
+				(box.vialsField.bottom - box.vialsField.top) - scale(14), TRUE);
+			SendMessageW(ui.vialsField, WM_SETFONT,
+				reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
 			SendMessageW(ui.valueField, WM_SETFONT,
 				reinterpret_cast<WPARAM>(ui.fontBody), TRUE);
 			SendMessageW(ui.levelField, WM_SETFONT,
@@ -1866,7 +1956,7 @@ namespace
 			{ StatCareerScore, whole(score * pick(1.0, 1.15)) },
 			{ StatTimeTotal, whole(timeTotal) },
 			{ StatTimeAlive, whole(timeAlive) },
-			{ StatRank, 55 },   // max rank: a long career at level 3 reads false
+			{ StatRank, static_cast<long>(kMaxRank) },   // a long career at level 3 reads false
 		};
 
 		std::string out;
@@ -1944,6 +2034,37 @@ namespace
 			}
 		}
 		return out;
+	}
+
+	// What unlock_custom currently parks in kVialsPath, or -1 when there is no
+	// entry, so the box opens showing what is already set rather than empty.
+	long customVials(const std::string& spec)
+	{
+		const std::string head = std::string(kVialsPath) + "=";
+		for (const std::string& entry : splitCustom(spec))
+		{
+			if (entry.size() > head.size() &&
+				entry.compare(0, head.size(), head) == 0)
+			{
+				return strtol(entry.c_str() + head.size(), nullptr, 10);
+			}
+		}
+		return -1;
+	}
+
+	void showVials()
+	{
+		if (!ui.vialsField)
+		{
+			return;
+		}
+		const long current = customVials(ui.config.get("unlock_custom"));
+		wchar_t text[16]{};
+		if (current >= 0)
+		{
+			_snwprintf(text, 15, L"%ld", current);
+		}
+		SetWindowTextW(ui.vialsField, text);
 	}
 
 	// Both owned blocks in one call, in a fixed order so the file is stable.
@@ -2297,9 +2418,54 @@ namespace
 		}
 	}
 
+	// Every Apply on every tab reads its number through here.
+	//
+	// ES_NUMBER keeps the boxes to digits, which left empty, over-long and
+	// out-of-range to catch, and nothing was catching them: the rank boxes
+	// took any 4 digits, the value boxes rejected only negatives, and wcstol
+	// turned a 10-digit entry into LONG_MAX and wrote that. A rejected entry
+	// says the range rather than clamping silently, so what lands in the
+	// profile is always the number that was typed.
+	bool readValue(HWND field, const std::wstring& what, Bounds bounds,
+		unsigned long long& out)
+	{
+		const std::wstring text = fieldText(field);
+		if (text.empty())
+		{
+			noteFail(what + L" — type a number first.");
+			return false;
+		}
+		if (text.size() > 10)
+		{
+			noteFail(what + L" — too many digits.");
+			return false;
+		}
+		unsigned long long value = 0;
+		for (const wchar_t c : text)
+		{
+			if (c < L'0' || c > L'9')
+			{
+				noteFail(what + L" — whole numbers only, no spaces or signs.");
+				return false;
+			}
+			value = value * 10 + static_cast<unsigned long long>(c - L'0');
+		}
+		if (value < bounds.lowest || value > bounds.highest)
+		{
+			wchar_t said[200]{};
+			_snwprintf(said, 199, L"%ls — use %llu to %llu.", what.c_str(),
+				bounds.lowest, bounds.highest);
+			noteFail(said);
+			return false;
+		}
+		out = value;
+		return true;
+	}
+
 	// Sets one path in unlock_custom, replacing any entry already there for
 	// the same path instead of stacking another copy.
-	std::string withPath(const std::string& spec, const std::string& path, long value)
+	std::string withPath(const std::string& spec, const std::string& path,
+		unsigned long long value)
 	{
 		const std::string head = path + "=";
 
@@ -2317,7 +2483,7 @@ namespace
 			out += entry;
 		}
 		char entry[128]{};
-		snprintf(entry, sizeof(entry), "%s=%ld", path.c_str(), value);
+		snprintf(entry, sizeof(entry), "%s=%llu", path.c_str(), value);
 		if (!out.empty())
 		{
 			out += "; ";
@@ -2325,7 +2491,7 @@ namespace
 		return out + entry;
 	}
 
-	std::string withStat(const std::string& spec, int index, long value)
+	std::string withStat(const std::string& spec, int index, unsigned long long value)
 	{
 		char path[64]{};
 		snprintf(path, sizeof(path), "playerstatslist[%d]/statvalue", index);
@@ -2480,16 +2646,10 @@ namespace
 			noteFail(L"Apply — pick a stat from the list first.");
 			return;
 		}
-		const std::wstring valueText = fieldText(ui.valueField);
-		if (valueText.empty())
+		unsigned long long value = 0;
+		if (!readValue(ui.valueField, statLabel(ui.statSelected),
+			boundsFor(ui.statSelected), value))
 		{
-			noteFail(L"Apply — type a number to write.");
-			return;
-		}
-		const long value = wcstol(valueText.c_str(), nullptr, 10);
-		if (value < 0)
-		{
-			noteFail(L"Apply — use a whole number, 0 or more.");
 			return;
 		}
 		if (ui.patch.state != inject::State::PatchLoaded)
@@ -2525,7 +2685,7 @@ namespace
 		ui.lastModified = ui.config.modified();
 
 		wchar_t message[200]{};
-		_snwprintf(message, 199, L"Set %ls to %ld — it lands the next time the "
+		_snwprintf(message, 199, L"Set %ls to %llu — it lands the next time the "
 			L"menu refreshes.", statLabel(ui.statSelected).c_str(), value);
 		expectPatchWrite();
 		noteOk(message, watch);
@@ -2556,20 +2716,34 @@ namespace
 			return;
 		}
 
+		// Read and bound both boxes before writing either, so a bad prestige
+		// cannot leave a level half-applied.
+		unsigned long long level = 0;
+		unsigned long long prestige = 0;
+		if (!levelText.empty() &&
+			!readValue(ui.levelField, L"Level", boundsNamed("rank", kMaxRank), level))
+		{
+			return;
+		}
+		if (!prestigeText.empty() &&
+			!readValue(ui.prestigeField, L"Prestige",
+				boundsNamed("plevel", kMaxPrestige), prestige))
+		{
+			return;
+		}
+
 		const RankStats where = rankStatsFor(ui.statsTree);
 		std::string custom = fresh.get("unlock_custom");
 		std::wstring said;
 
 		if (!levelText.empty())
 		{
-			const long level = wcstol(levelText.c_str(), nullptr, 10);
 			custom = withStat(custom, where.rank, level);
 			custom = withStat(custom, where.rankXp, 0);   // start of that level
 			said = L"level " + std::to_wstring(level);
 		}
 		if (!prestigeText.empty())
 		{
-			const long prestige = wcstol(prestigeText.c_str(), nullptr, 10);
 			custom = withStat(custom, where.prestige, prestige);
 			if (where.hasPrestiged >= 0)
 			{
@@ -2601,21 +2775,14 @@ namespace
 	void onMapApplyClicked()
 	{
 		const Stopwatch watch;
-		const std::wstring valueText = fieldText(ui.valueField);
-		if (valueText.empty())
-		{
-			noteFail(L"Apply — type a number to write.");
-			return;
-		}
 		if (ui.patch.state != inject::State::PatchLoaded)
 		{
 			noteFail(L"Apply — the patch is not running in the game.");
 			return;
 		}
-		const long value = wcstol(valueText.c_str(), nullptr, 10);
-		if (value < 0)
+		unsigned long long value = 0;
+		if (!readValue(ui.valueField, kZmMapStats[ui.mapStatSelected], Bounds{}, value))
 		{
-			noteFail(L"Apply — use a whole number, 0 or more.");
 			return;
 		}
 
@@ -2641,8 +2808,54 @@ namespace
 		expectPatchWrite();
 
 		wchar_t message[220]{};
-		_snwprintf(message, 219, L"Set %ls %ls to %ld — lands at the next menu refresh.",
+		_snwprintf(message, 219, L"Set %ls %ls to %llu — lands at the next menu refresh.",
 			kZmMaps[ui.mapSelected].name, kZmMapStats[ui.mapStatSelected], value);
+		noteOk(message, watch);
+	}
+
+	// Unlocks tab: liquid divinium. Writes kVialsPath into unlock_custom, the
+	// same way the per-map stats go in, and switches the stats target to the
+	// zombies tree because that is the only tree the member exists in. See
+	// kVialsPath for why this is the only reachable thing and why the server
+	// may undo it.
+	void onVialsApplyClicked()
+	{
+		const Stopwatch watch;
+		if (ui.patch.state != inject::State::PatchLoaded)
+		{
+			noteFail(L"Liquid divinium — the patch is not running in the game.");
+			return;
+		}
+		unsigned long long value = 0;
+		if (!readValue(ui.vialsField, L"Liquid divinium",
+			Bounds{ 0, kVialsMax }, value))
+		{
+			return;
+		}
+
+		cfg::Config fresh;
+		if (!fresh.load(ui.config.path()))
+		{
+			noteFail(L"Could not read " + ui.config.path(), watch);
+			return;
+		}
+		fresh.set("unlock_custom",
+			withPath(fresh.get("unlock_custom"), kVialsPath, value));
+		fresh.set("statsmode", "zm");   // vialsowed only exists in the zm tree
+		fresh.setFlag("unlockprofile", true);
+		if (!fresh.save())
+		{
+			noteFail(L"Could not write " + ui.config.path(), watch);
+			return;
+		}
+		ui.config = fresh;
+		ui.lastModified = ui.config.modified();
+		expectPatchWrite();
+
+		wchar_t message[240]{};
+		_snwprintf(message, 239,
+			L"vialsowed set to %llu — lands at the next menu refresh. The server owns "
+			L"the real balance and may clear it, so check the factory in game.", value);
 		noteOk(message, watch);
 	}
 
@@ -2726,6 +2939,9 @@ namespace
 			break;
 		case IdSetRank:
 			onSetRankClicked();
+			break;
+		case IdVialsApply:
+			onVialsApplyClicked();
 			break;
 		case IdInject:
 			onInjectClicked();
@@ -2908,6 +3124,12 @@ namespace
 		else if (ui.tab == Tab::Unlocks)
 		{
 			fillRect(graphics, ui.box.unlockRule, theme::line.color());
+			fillRect(graphics, ui.box.vialsRule, theme::line.color());
+			const Gdiplus::RectF vials = theme::toRectF(ui.box.vialsField);
+			theme::fillRounded(graphics, vials, static_cast<float>(scale(8)),
+				theme::field.color());
+			theme::strokeRounded(graphics, vials, static_cast<float>(scale(8)),
+				theme::line.color());
 		}
 		else if (ui.tab == Tab::Stats)
 		{
@@ -3266,6 +3488,10 @@ namespace
 				drawText(dc, rowLabels[i], ui.fontBody, theme::text, ui.box.writeRows[i]);
 			}
 
+			drawText(dc, L"Liquid divinium", ui.fontLabel, theme::text,
+				ui.box.vialsLabel);
+			drawText(dc, L"vialsowed, 0-255", ui.fontSub, theme::textFaint,
+				ui.box.vialsHint);
 		}
 		else if (ui.tab == Tab::Stats)
 		{
@@ -3329,9 +3555,20 @@ namespace
 			if (ui.statSelected >= 0)
 			{
 				const CommonStat* common = commonFor(ui.statSelected);
-				if (common && common->range[0] != 0)
+				const Bounds bounds = boundsFor(ui.statSelected);
+				if (common && (bounds.lowest > 0 || bounds.highest < kStatValueMax))
 				{
-					guide = std::wstring(common->label) + L": " + common->range +
+					// Printed from the bounds Apply enforces, so the hint
+					// cannot promise a range the write refuses.
+					wchar_t said[200]{};
+					_snwprintf(said, 199, L"%ls: %llu to %llu. Apply writes it "
+						L"straight away.", common->label, bounds.lowest,
+						bounds.highest);
+					guide = said;
+				}
+				else if (common && common->note[0] != 0)
+				{
+					guide = std::wstring(common->label) + L": " + common->note +
 						L". Apply writes it straight away.";
 				}
 				else
@@ -4058,6 +4295,9 @@ namespace
 			0, 0, 10, 10, ui.window, reinterpret_cast<HMENU>(kEditLevel), instance, nullptr);
 		ui.prestigeField = CreateWindowExW(0, L"EDIT", L"", fieldStyle | ES_NUMBER,
 			0, 0, 10, 10, ui.window, reinterpret_cast<HMENU>(kEditPrestige), instance, nullptr);
+		ui.vialsField = CreateWindowExW(0, L"EDIT", L"", fieldStyle | ES_NUMBER,
+			0, 0, 10, 10, ui.window, reinterpret_cast<HMENU>(kEditVials), instance, nullptr);
+		SendMessageW(ui.vialsField, EM_SETLIMITTEXT, 3, 0);
 		SendMessageW(ui.levelField, EM_SETLIMITTEXT, 4, 0);
 		SendMessageW(ui.prestigeField, EM_SETLIMITTEXT, 3, 0);
 		SendMessageW(ui.searchField, EM_SETLIMITTEXT, 64, 0);
@@ -4200,6 +4440,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 	refreshInjectLabel();
 	SetWindowTextW(ui.nameField, widen(ui.config.get("playername", "Unknown Soldier")).c_str());
 	SetWindowTextW(ui.passwordField, widen(ui.config.get("networkpassword")).c_str());
+	showVials();
 	sweepOldFiles();
 	setStatus(L"Settings file: " + ui.config.path());
 	setStatus(describeTarget());

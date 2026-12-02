@@ -4,6 +4,7 @@
 #include "StatsUnlock.h"
 #include "LootSpin.h"
 #include "StatsEditor.h"
+#include "ReliableAckFix.h"
 
 const char zbr_window_text[] = ZBR_WINDOW_TEXT;
 #if defined(_MSC_VER)
@@ -198,6 +199,21 @@ namespace hooks {
 			if (message && mode && (!Protection::I_stricmp(message, "requeststats") || !Protection::I_stricmp(message, "requeststats\n")) && !Protection::I_stricmp(mode, "CP"))
 			{
 				return CL_ConnectionlessCMD(clientNum, from, msg);
+			}
+
+			// `error` carries a disconnect reason that the game formats into a
+			// fixed-size buffer, so an oversized one can overrun it. Nothing
+			// legitimate needs the room: a real payload is a localisation key
+			// such as EXE_SERVERDISCONNECTREASON. Dropped rather than
+			// truncated, so none of the sender's text reaches the formatter.
+			// Only this command is capped. `print` plausibly formats the same
+			// way, but that is unverified, and a cap on a handler that does not
+			// need one would silently drop long legitimate output.
+			constexpr std::uint32_t maxErrorPacketSize = 1024;
+			if (message && msg && msg->cursize > maxErrorPacketSize &&
+				!Protection::I_stricmp(message, "error"))
+			{
+				return 1;
 			}
 
 			// Filter packets, only allow legit packets through, block the rest
@@ -911,6 +927,7 @@ namespace hooks {
 	{
 		campaign_fixes::InstallHooks();
 		lua_symbols::InstallHooks();
+		reliable_ack_fix::InstallHooks();   // on by default; T7_ENABLE_RELIABLEACK_FIX=0 to disable
 
 		using namespace functions;
 		T7_HOOK(0x1EEA560, hkLobbyMsgRW_PrepWriteMsg, LobbyMsgRW_PrepWriteMsg);

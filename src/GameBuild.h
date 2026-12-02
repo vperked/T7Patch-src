@@ -13,6 +13,14 @@ namespace bo3
         September2026
     };
 
+    // The Build names are just labels for two distinct binaries, not their ship
+    // dates: the PE TimeDateStamps are reproducible-build fingerprints, not real
+    // timestamps (0x693D731E decodes to ~Dec 2025, 0x6A7B6355 to ~Aug 2026, and
+    // neither is a true release date). In particular the build labelled
+    // "September2026" (0x6A7B6355) is the one that actually shipped via the
+    // unannounced 2026-02-19 update - it is the current, newest build - while
+    // "February2026" (0x693D731E) is the older, superseded binary. The names are
+    // kept as-is to avoid churning every reference across the tree.
     inline constexpr std::uint32_t February2026TimeDateStamp = 0x693D731E;
     inline constexpr std::uint32_t February2026RetailImageSize = 0x1D74AC00;
     inline constexpr std::uint32_t February2026DumpImageSize = 0x1D74B000;

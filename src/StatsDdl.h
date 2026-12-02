@@ -1,5 +1,12 @@
 #pragma once
 
+// The baked schema, for IdentifyTree's campaign signature and for the path
+// checks in StatsUnlock.cpp. Included here rather than per file so every
+// translation unit compiles the same T7_HAVE_CP_SCHEMA: the inline functions
+// below are guarded on it, and a file that reached them without the schema
+// gave them a second, campaign-blind definition.
+#include "StatsSchema.h"
+
 // Safe walking of the game's stats DDL tree, shared by the stats writer
 // (StatsUnlock) and the stats dump (StatsEditor).
 //
