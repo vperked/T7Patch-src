@@ -72,6 +72,32 @@ namespace
 			++g_failures;
 		}
 	}
+
+	// What the live detour actually does. drops() must be true only for the
+	// out-of-window cases the engine's own 32-bit guard misses; everything else
+	// (in window, or an over-ring gap the engine catches) must fall through to
+	// the original so the engine handles it.
+	void detour_drops(std::int32_t seq, std::int32_t ack, std::int32_t max, const char* note)
+	{
+		++g_checks;
+		if (!reliable_ack_fix::should_drop(seq, ack, max))
+		{
+			std::printf("  FAIL  detour should drop (%s): %s -> passed through\n",
+				note, row(seq, ack, max).c_str());
+			++g_failures;
+		}
+	}
+
+	void detour_defers(std::int32_t seq, std::int32_t ack, std::int32_t max, const char* note)
+	{
+		++g_checks;
+		if (reliable_ack_fix::should_drop(seq, ack, max))
+		{
+			std::printf("  FAIL  detour should defer to engine (%s): %s -> dropped early\n",
+				note, row(seq, ack, max).c_str());
+			++g_failures;
+		}
+	}
 }
 
 int main()
@@ -128,6 +154,39 @@ int main()
 	in_window(64, 0, 64, "gap == smaller ring");
 	out_of_window(65, 0, 64, "one past the smaller ring");
 	in_window(65, 0, 128, "same gap fits the larger ring");
+
+	// -----------------------------------------------------------------
+	// The detour decision: drop only what the engine's own guard misses.
+	// -----------------------------------------------------------------
+	// In window: never the detour's business.
+	detour_defers(10, 9, kMax, "in window");
+	detour_defers(128, 0, kMax, "gap == ring size");
+	detour_defers(0, 0, kMax, "fresh client");
+
+	// Plain over-ring gaps: the engine's signed subtraction gives a large
+	// positive number > ring, so the engine drops the client cleanly. The
+	// detour must step aside and let it, rather than wedge the client.
+	detour_defers(129, 0, kMax, "one past the ring - engine catches it");
+	detour_defers(1000, 0, kMax, "far behind - engine catches it");
+	detour_defers(300, 171, kMax, "over ring, offset - engine catches it");
+
+	// The overflow cases the engine's 32-bit subtraction wraps under the bound:
+	// the engine would NOT catch these, so the detour must drop them itself.
+	detour_drops(10, kI32Min, kMax, "INT_MIN acknowledge - engine misses, detour drops");
+	detour_drops(0, kI32Min, kMax, "INT_MIN vs zero - engine misses, detour drops");
+	// INT_MIN+1 is the opposite: the engine's signed subtraction wraps to a
+	// large POSITIVE value (> ring), so the engine catches it and the detour
+	// defers. The vulnerable window is only where the wrapped gap lands <= ring.
+	detour_defers(0, kI32Min + 1, kMax, "INT_MIN+1 - engine's wrap exceeds ring, so engine catches it");
+
+	// A tiny ahead-ack (ack > seq by a little): the engine's gap is negative so
+	// it does not catch it, and the ring walk would not iterate - but the ack is
+	// still forged, so dropping (not sending updates) is the safe choice.
+	detour_drops(10, 11, kMax, "one ahead - forged, detour drops");
+
+	// INT_MAX gap: the subtraction overflows negative, so the engine misses it
+	// and the detour must drop.
+	detour_drops(kI32Max, -1, kMax, "INT_MAX vs -1 - gap overflows, detour drops");
 
 	// -----------------------------------------------------------------
 	if (g_failures == 0)

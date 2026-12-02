@@ -8,14 +8,14 @@
 #include <atomic>
 #include <vector>
 
-// The DDL write API, recovered from the game's own code. Reading and walking
-// go through stats_ddl::Walk (StatsDdl.h), which checks every path component
-// against what the tree expects; this file only adds the read and the write:
+// The DDL write API, recovered from the game's own code. Reading, writing and
+// walking go through StatsDdl.h (stats_ddl::Walk checks every path component
+// against what the tree expects); this file only decides what to write:
 //
 //   root -> the item array          Walk(root, cursor, {Name("ItemStats")})
 //   element i, then its member      Walk(cursor, leaf, {Index(i), Name("purchased")})
 //   named member, then element i    Walk(root, leaf, {Name("demonwareFlags"), Index(i)})
-//   write it                        DDL_WriteUInt(&leaf, context, value)
+//   write it                        stats_ddl::WriteUInt(&leaf, context, value)
 //
 // Observed at live RVAs 0x24A9800 (SetUInt) and 0x24A8DC0 (GetUInt) on the
 // September build, and at the February RVAs below through REBASE. The stats
@@ -23,12 +23,6 @@
 // ItemStats, with LiveStats_Core_GetRootDDLState as a fallback.
 namespace
 {
-	using DdlGetUInt = unsigned int(__fastcall*)(void* cursor, void* context);
-	using DdlSetUInt = __int64(__fastcall*)(void* cursor, void* context, int value);
-
-	const auto DDL_ReadUInt = reinterpret_cast<DdlGetUInt>(REBASE(0x24A9480));
-	const auto DDL_WriteUInt = reinterpret_cast<DdlSetUInt>(REBASE(0x24A9EC0));
-
 	using stats_ddl::Cursor;
 	using stats_ddl::Index;
 	using stats_ddl::Name;
@@ -102,10 +96,10 @@ namespace
 
 	bool writeLeaf(void* context, Cursor& leaf, int value)
 	{
-		DDL_WriteUInt(leaf.get(), context, value);
+		stats_ddl::WriteUInt(leaf.get(), context, value);
 		if (g_alsoWriteTo)
 		{
-			DDL_WriteUInt(leaf.get(), g_alsoWriteTo, value);
+			stats_ddl::WriteUInt(leaf.get(), g_alsoWriteTo, value);
 		}
 		return true;
 	}
@@ -121,28 +115,6 @@ namespace
 			return false;
 		}
 		return writeLeaf(context, leaf, value);
-	}
-
-	// Tree -> tables: the only part of the checking that has to know about
-	// stats_ddl, which is why it stayed here rather than moving to the header.
-	bool schemaFor(stats_ddl::Tree tree, SchemaTables& out)
-	{
-		switch (tree)
-		{
-		case stats_ddl::Tree::Mp:
-			out = { kMpMembers, kMpStructs, static_cast<int>(std::size(kMpStructs)) };
-			return true;
-		case stats_ddl::Tree::Zm:
-			out = { kZmMembers, kZmStructs, static_cast<int>(std::size(kZmStructs)) };
-			return true;
-#ifdef T7_HAVE_CP_SCHEMA
-		case stats_ddl::Tree::Cp:
-			out = { kCpMembers, kCpStructs, static_cast<int>(std::size(kCpStructs)) };
-			return true;
-#endif
-		default:
-			return false;   // Auto: no schema to check against, so let it pass
-		}
 	}
 
 	// Walks `steps` from `parent`, writing `value` at the end. A wildcard step
@@ -163,7 +135,7 @@ namespace
 		{
 			if (last)
 			{
-				// Through writeLeaf, not DDL_WriteUInt: the frontend may read
+				// Through writeLeaf, not stats_ddl::WriteUInt: the frontend may read
 				// the stable context rather than the writer's one, so a custom
 				// entry has to reach both copies for the same reason the
 				// categories do. Writing only the live context left every
@@ -222,7 +194,8 @@ namespace
 		std::string& firstEmptyEntry, int& emptyEntries)
 	{
 		SchemaTables schema;
-		const bool checked = schemaFor(tree, schema);
+		// Auto has no schema to check against, so its entries pass unchecked.
+		const bool checked = stats_ddl::SchemaFor(tree, schema);
 		int writes = 0;
 		std::size_t start = 0;
 		while (start <= spec.size())
@@ -315,7 +288,7 @@ namespace
 			setReport("itemstats[0] has no purchased member - nothing written");
 			return false;
 		}
-		DDL_WriteUInt(leaf.get(), context, 1);
+		stats_ddl::WriteUInt(leaf.get(), context, 1);
 
 		Cursor readBack;
 		if (!walkIndexedMember(itemArray.get(), readBack, 0, stats_paths::itemPurchased))
@@ -323,7 +296,7 @@ namespace
 			setReport("could not re-read itemstats[0]/purchased - nothing further written");
 			return false;
 		}
-		if (DDL_ReadUInt(readBack.get(), context) != 1)
+		if (stats_ddl::ReadUInt(readBack.get(), context) != 1)
 		{
 			setReport("itemstats[0]/purchased did not read back as 1 - stopping before "
 				"writing the rest");
@@ -339,7 +312,15 @@ namespace
 		return LiveStats_Core_GetStableDDLContext(CONTROLLER_INDEX_0, mode);
 	}
 
-	bool applyUnlocks(const stats_unlock::Selection& chosen, stats_ddl::Tree want)
+	// What one attempt achieved. Only Retry is worth trying again: the tree is
+	// not there yet, or its shape was not right. Done means the tree was reached
+	// and the attempt has its answer in the report, even when that answer is
+	// that there was nothing to write (every custom entry refused, say) -
+	// retrying that would repeat the same refusal and then bury the useful
+	// report under "the stats tree never appeared".
+	enum class Attempt { Retry, Wrote, NothingToWrite };
+
+	Attempt applyUnlocks(const stats_unlock::Selection& chosen, stats_ddl::Tree want)
 	{
 		// `statsmode` in t7patch.conf: a named tree is written only to the session
 		// mode whose tree identifies as that one; auto uses whatever the game is in.
@@ -360,7 +341,7 @@ namespace
 					stats_ddl::TreeName(want));
 			}
 			setReport(message);
-			return false;
+			return Attempt::Retry;
 		}
 
 		void* const context = slot.context;
@@ -388,7 +369,7 @@ namespace
 					"the stats tree (%s, mode %d) has no %s member - nothing written",
 					rootSource, mode, stats_paths::itemStats);
 				setReport(message);
-				return false;
+				return Attempt::Retry;
 			}
 			// The campaign tree has no item array: those categories do not apply to
 			// it, and the custom writes below still do.
@@ -399,7 +380,7 @@ namespace
 		// itemstats[0]/purchased and reads it back.
 		if (wantItemArray && !verifyRoundTrip(context, itemArray))
 		{
-			return false;
+			return Attempt::Retry;
 		}
 
 		int items = 0;
@@ -488,11 +469,11 @@ namespace
 			std::string uploaded(message);
 			uploaded += " Uploaded to Demonware.";
 			setReport(uploaded);
-			return wrote;
+			return Attempt::Wrote;
 		}
 
 		setReport(message);
-		return wrote;
+		return wrote ? Attempt::Wrote : Attempt::NothingToWrite;
 	}
 }
 
@@ -552,11 +533,17 @@ namespace stats_unlock
 		}
 		g_nextAttemptTick.store(now + kRetryIntervalMs, std::memory_order_release);
 
-		if (applyUnlocks(chosen, want))
+		const Attempt attempt = applyUnlocks(chosen, want);
+		if (attempt != Attempt::Retry)
 		{
-			g_lastWritten = chosen;
-			g_lastWrittenTree = want;
-			g_hasWritten = true;
+			// Only a real write is remembered, so a request that wrote nothing
+			// is evaluated afresh the next time it is made.
+			if (attempt == Attempt::Wrote)
+			{
+				g_lastWritten = chosen;
+				g_lastWrittenTree = want;
+				g_hasWritten = true;
+			}
 			g_force.store(false, std::memory_order_release);
 			g_pending.store(false, std::memory_order_release);
 			return;

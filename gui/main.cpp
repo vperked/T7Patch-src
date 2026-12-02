@@ -1505,8 +1505,70 @@ namespace
 		return close == std::string::npos ? std::string() : json.substr(open + 1, close - open - 1);
 	}
 
+	// Release assets are served from github.com and, after GitHub's redirect,
+	// from *.githubusercontent.com. Anything else is not a release of ours.
+	bool isReleaseHost(const std::wstring& host)
+	{
+		const auto endsWith = [&](const wchar_t* suffix)
+		{
+			const std::size_t length = wcslen(suffix);
+			return host.size() >= length &&
+				_wcsicmp(host.c_str() + host.size() - length, suffix) == 0;
+		};
+		return _wcsicmp(host.c_str(), L"github.com") == 0 ||
+			endsWith(L".githubusercontent.com");
+	}
+
+	// A staged binary has to be what it claims before it replaces a working
+	// one: a 64-bit PE of the right kind, and for the patch DLL one that
+	// exports the entry point the injector calls. A truncated or HTML-error
+	// download fails here instead of becoming the new exe or DLL.
+	bool isValidStagedBinary(const std::wstring& path, bool expectDll)
+	{
+		constexpr DWORD kMaxBinaryBytes = 64u * 1024u * 1024u;
+		const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+			nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE)
+		{
+			return false;
+		}
+		const DWORD length = GetFileSize(file, nullptr);
+		if (length == INVALID_FILE_SIZE || length < 0x400 || length > kMaxBinaryBytes)
+		{
+			CloseHandle(file);
+			return false;
+		}
+		std::string bytes(length, '\0');
+		DWORD read = 0;
+		const bool readAll = ReadFile(file, bytes.data(), length, &read, nullptr) && read == length;
+		CloseHandle(file);
+		if (!readAll)
+		{
+			return false;
+		}
+
+		IMAGE_DOS_HEADER dos{};
+		std::memcpy(&dos, bytes.data(), sizeof(dos));
+		if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 ||
+			static_cast<std::size_t>(dos.e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > bytes.size())
+		{
+			return false;
+		}
+		IMAGE_NT_HEADERS64 nt{};
+		std::memcpy(&nt, bytes.data() + dos.e_lfanew, sizeof(nt));
+		if (nt.Signature != IMAGE_NT_SIGNATURE ||
+			nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+			nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+			((nt.FileHeader.Characteristics & IMAGE_FILE_DLL) != 0) != expectDll)
+		{
+			return false;
+		}
+		return !expectDll || bytes.find("zbr_run_gamemode_lui") != std::string::npos;
+	}
+
 	// GETs a URL to a file. Follows the redirect GitHub uses for assets, so
-	// the host is taken from the URL rather than assumed.
+	// the host is taken from the URL rather than assumed. Succeeds only when
+	// every byte the server announced arrived and was written.
 	bool downloadTo(const std::wstring& url, const std::wstring& target, unsigned& status)
 	{
 		status = 0;
@@ -1526,6 +1588,10 @@ namespace
 		if (parts.nScheme != INTERNET_SCHEME_HTTPS)
 		{
 			return false;   // never fetch an update over plain http
+		}
+		if (!isReleaseHost(host))
+		{
+			return false;
 		}
 
 		const HINTERNET session = WinHttpOpen(L"T7Patch-Updater",
@@ -1556,39 +1622,72 @@ namespace
 						WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX);
 					status = code;
 
-					if (code == 200)
+					// After the redirect: the file must still come from GitHub.
+					wchar_t finalUrl[2048]{};
+					DWORD finalUrlBytes = sizeof(finalUrl);
+					bool hostOk = false;
+					if (WinHttpQueryOption(request, WINHTTP_OPTION_URL, finalUrl, &finalUrlBytes))
+					{
+						URL_COMPONENTS landed{};
+						landed.dwStructSize = sizeof(landed);
+						wchar_t finalHost[256]{};
+						landed.lpszHostName = finalHost;
+						landed.dwHostNameLength = static_cast<DWORD>(std::size(finalHost));
+						hostOk = WinHttpCrackUrl(finalUrl, 0, 0, &landed) &&
+							landed.nScheme == INTERNET_SCHEME_HTTPS && isReleaseHost(finalHost);
+					}
+
+					// What the server says the body is; absent means unknown.
+					DWORD announced = 0;
+					DWORD announcedSize = sizeof(announced);
+					const bool knowsLength = WinHttpQueryHeaders(request,
+						WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+						WINHTTP_HEADER_NAME_BY_INDEX, &announced, &announcedSize,
+						WINHTTP_NO_HEADER_INDEX) != FALSE;
+
+					if (code == 200 && hostOk)
 					{
 						const HANDLE file = CreateFileW(target.c_str(), GENERIC_WRITE, 0,
 							nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 						if (file != INVALID_HANDLE_VALUE)
 						{
-							ok = true;
+							// Success is earned: only a clean end of stream with
+							// every announced byte written counts. A dropped
+							// connection or a failed read leaves `ok` false.
 							std::vector<char> chunk(64 * 1024);
-							for (;;)
+							unsigned long long total = 0;
+							bool finished = false;
+							bool failed = false;
+							while (!finished && !failed)
 							{
 								DWORD available = 0;
-								if (!WinHttpQueryDataAvailable(request, &available) ||
-									available == 0)
+								if (!WinHttpQueryDataAvailable(request, &available))
 								{
-									break;
+									failed = true;
 								}
-								const DWORD want = available > chunk.size()
-									? static_cast<DWORD>(chunk.size()) : available;
-								DWORD read = 0;
-								if (!WinHttpReadData(request, chunk.data(), want, &read) ||
-									read == 0)
+								else if (available == 0)
 								{
-									break;
+									finished = true;
 								}
-								DWORD written = 0;
-								if (!WriteFile(file, chunk.data(), read, &written, nullptr) ||
-									written != read)
+								else
 								{
-									ok = false;
-									break;
+									const DWORD want = available > chunk.size()
+										? static_cast<DWORD>(chunk.size()) : available;
+									DWORD read = 0;
+									DWORD written = 0;
+									if (!WinHttpReadData(request, chunk.data(), want, &read) ||
+										read == 0 ||
+										!WriteFile(file, chunk.data(), read, &written, nullptr) ||
+										written != read)
+									{
+										failed = true;
+									}
+									total += read;
 								}
 							}
 							CloseHandle(file);
+							ok = finished && !failed && total > 0 &&
+								(!knowsLength || total == announced);
 							if (!ok)
 							{
 								DeleteFileW(target.c_str());
@@ -1665,32 +1764,62 @@ namespace
 		unsigned dllStatus = 0;
 		const bool gotExe = downloadTo(widen(exeUrl), stagedExe, exeStatus);
 		const bool gotDll = downloadTo(widen(dllUrl), stagedDll, dllStatus);
-		if (!gotExe || !gotDll)
+		const auto discardStaged = [&]
 		{
 			DeleteFileW(stagedExe.c_str());
 			DeleteFileW(stagedDll.c_str());
-			result->problem = L"the download did not finish";
+		};
+		const auto finish = [&]
+		{
 			result->ms = watch.ms();
 			PostMessageW(ui.window, WM_INSTALL_DONE, 0, reinterpret_cast<LPARAM>(result));
 			return 0;
+		};
+		if (!gotExe || !gotDll)
+		{
+			discardStaged();
+			result->problem = L"the download did not finish";
+			return finish();
+		}
+		if (!isValidStagedBinary(stagedExe, false) || !isValidStagedBinary(stagedDll, true))
+		{
+			discardStaged();
+			result->problem = L"the download is not a valid T7 Patch binary";
+			return finish();
 		}
 
-		// The DLL is only swapped when the game is not holding it.
+		// All or nothing: the exe and the DLL ship as a pair, so neither is
+		// swapped unless both can be. The DLL goes first because a failed exe
+		// swap can still be undone by moving the parked DLL back.
+		const std::wstring liveDll = here + L"\\T7Patch.dll";
 		if (cfg::gameIsRunning())
 		{
+			// The game holds the DLL: leave it on the old code, and the exe with
+			// it, rather than split the pair.
 			result->dllHeldByGame = true;
-			DeleteFileW(stagedDll.c_str());
+			discardStaged();
+			result->problem = L"close Black Ops III first - the patch is in use";
+			return finish();
 		}
-		else
+
+		result->dllUpdated = swapInPlace(liveDll, stagedDll);
+		if (!result->dllUpdated)
 		{
-			result->dllUpdated = swapInPlace(here + L"\\T7Patch.dll", stagedDll);
+			discardStaged();
+			result->problem = L"could not replace the patch DLL";
+			return finish();
 		}
 		result->exeUpdated = swapInPlace(ownExePath(), stagedExe);
-		result->ok = result->exeUpdated;
 		if (!result->exeUpdated)
 		{
+			// Put the old DLL back so the pair still matches.
+			MoveFileExW((liveDll + L".old").c_str(), liveDll.c_str(), MOVEFILE_REPLACE_EXISTING);
+			result->dllUpdated = false;
+			discardStaged();
 			result->problem = L"could not replace the settings window";
+			return finish();
 		}
+		result->ok = true;
 		result->ms = watch.ms();
 
 		PostMessageW(ui.window, WM_INSTALL_DONE, 0, reinterpret_cast<LPARAM>(result));
@@ -2854,8 +2983,9 @@ namespace
 
 		wchar_t message[240]{};
 		_snwprintf(message, 239,
-			L"vialsowed set to %llu — lands at the next menu refresh. The server owns "
-			L"the real balance and may clear it, so check the factory in game.", value);
+			L"vialsowed set to %llu — lands at the next menu refresh. The stats target "
+			L"is now the zombies tree. The server owns the real balance and may "
+			L"clear it, so check the factory in game.", value);
 		noteOk(message, watch);
 	}
 
@@ -4031,9 +4161,7 @@ namespace
 			{
 				ui.updateAvailable = false;
 				layout();
-				append(done->dllHeldByGame
-					? L"Updated — restart this window. The patch updates once the game closes."
-					: L"Updated — restart this window to use the new version.",
+				append(L"Updated — restart this window to use the new version.",
 					Result::Ok, true, done->ms);
 			}
 			InvalidateRect(window, nullptr, FALSE);

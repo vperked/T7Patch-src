@@ -307,6 +307,33 @@ int main()
 	step_refused("[7]");
 	step_refused("");
 
+	// Nothing may follow the index: it used to be dropped without a word, so
+	// `unlocks[3]junk` and `unlocks[3][4]` both wrote element 3.
+	step_refused("icons[7]junk");
+	step_refused("icons[7][8]");
+	step_refused("icons[7] x");
+	step_refused("icons[*][*]");
+	step_refused("icons]");
+	step_refused("a]b");
+
+	// -----------------------------------------------------------------
+	// Entries that parsed before and must now be refused.
+	// -----------------------------------------------------------------
+	rejects(mp(), "mp", "unlocks[3]junk", "255");
+	rejects(mp(), "mp", "unlocks[3][4]", "255");
+	rejects(mp(), "mp", "unlocks[3] x", "255");
+
+	// An array written without an element would put a number into the array
+	// node itself.
+	rejects(mp(), "mp", "unlocks", "255");
+	rejects(mp(), "mp", "musicunlocks", "1");
+	accepts(mp(), "mp", "unlocks[3]", "255");
+	accepts(mp(), "mp", "unlocks[*]", "255");
+
+	// One wildcard per entry: two would multiply into every combination.
+	rejects(mp(), "mp", "emblemstats/icons[*]/x[*]", "1");
+	rejects(zm(), "zm", "playerstatsbymap[*]/stats[*]/statvalue", "1");
+
 	// -----------------------------------------------------------------
 	if (g_failures == 0)
 	{

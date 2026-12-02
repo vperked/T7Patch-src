@@ -39,36 +39,16 @@ typedef bool(__fastcall* tReadP2PPacket)(uintptr_t thisptr, void* pub_dest, unsi
 #define PTR_LobbyMsgRW_PackageElement REBASE(0x1EEA320)
 #define PTR_LobbyMsgRW_PackageGlob REBASE(0x1EEA3B0)
 #define PTR_dwInstantHandleLobbyMessage REBASE(0x143A7A0)
-#define PTR_ProbeLobbyInfo REBASE(0x1EDA510)
-#define PTR_NET_OutOfBandPrint REBASE(0x211B310)
-#define PTR_dwCommonAddrToNetadr REBASE(0x143C380)
-#define PTR_dwRegisterSecIDAndKey REBASE(0x143E140)
-#define PTR_LobbyMsgRW_PrepWriteMsg REBASE(0x1EEA560)
-#define PTR_LobbyMsgRW_PackageUShort REBASE(0x1EEA4B0)
 #define PTR_LobbySession_GetSession REBASE(0x1EC1650)
 #define PTR_LobbySession_GetClientByClientNum REBASE(0x1EF3FB0)
 #define PTR_LobbySession_GetControllingLobbySession REBASE(0x1EBFDA0)
 #define PTR_MsgMutableClientInfo_Package REBASE(0x1EC8400)
-#define PTR_MSG_Init REBASE(0x20FCB80)
-#define PTR_MSG_WriteString REBASE(0x20FFE20)
-#define PTR_MSG_WriteShort REBASE(0x211A2D0)
 #define PTR_MSG_WriteByte REBASE(0x20FF3C0)
-#define PTR_MSG_WriteData REBASE(0x20FF3E0)
-#define PTR_Com_ControllerIndex_GetLocalClientNum REBASE(0x20E3700)
-#define PTR_Com_LocalClient_GetNetworkID REBASE(0x20E3890)
-#define PTR_NET_OutOfBandData REBASE(0x211B200)
-#define PTR_LobbyMsgTransport_SendToAdr REBASE(0x1EEC740)
 #define PTR_MSG_ReadData REBASE(0x20FD0B0)
 #define PTR_LobbyMsgRW_PrepReadData REBASE(0x1EEA150)
-#define PTR_MSG_InfoResponse REBASE(0x1ED5B40)
-#define PTR_LobbyMsgRW_PackageChar REBASE(0x1EEA300)
 #define PTR_LobbyMsgRW_PackageFloat REBASE(0x1EEA390)
-#define PTR_dwInstantSendMessage REBASE(0x143A830)
 #define PTR_I_stricmp REBASE(0x227CB20)
 #define PTR_Cbuf_AddText REBASE(0x20DFF50)
-#define PTR_LobbySession_GetClientNetAdrByIndex REBASE(0x1EBFCC0)
-#define PTR_LobbyJoin_Reserve REBASE(0x1EDBA00)
-#define PTR_CL_GetConfigString REBASE(0x1321130)
 #define STEAMAPI_STEAMUSER REBASE(0x10B3DC20)
 #define STEAMAPI_INTERFACE REBASE(0x10B3DC40)
 #define STEAMAPI_FRIENDS REBASE(0x10B3DC20)
@@ -167,7 +147,6 @@ inline auto Com_SessionMode_GetMode = reinterpret_cast<int(__cdecl*)()>REBASE(0x
 inline auto LiveStats_Core_GetRootDDLState = reinterpret_cast<DDLState* (__fastcall*)(int fileType)>REBASE(0x1E9D300);
 inline auto LiveStats_Core_GetDDLContext = reinterpret_cast<DDLContext* (__fastcall*)(unsigned int controllerIndex, int mode)>REBASE(0x1E9D290);
 inline auto LiveStats_Core_GetStableDDLContext = reinterpret_cast<DDLContext* (__fastcall*)(unsigned int controllerIndex, int mode)>REBASE(0x1E9D360);
-inline auto DDL_SetUInt = reinterpret_cast<__int64(__fastcall*)(__int64 result, __int64 state, int value)>REBASE(0x24A9EC0);
 
 // Stat write by key.
 inline auto LiveStats_SetStatByKey = reinterpret_cast<bool(__fastcall*)(int mode, ControllerIndex_t controllerIndex, int keyIndex, int value)>REBASE(0x1E99B80);

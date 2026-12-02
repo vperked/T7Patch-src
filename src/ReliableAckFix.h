@@ -17,8 +17,9 @@
 // weakening the other side of the window.
 //
 // The check below is the whole of the fix that can be written without the game:
-// clamp the trusted window to [host - ring, host]. Everything else here is
-// build-specific and must come from IDA on the September 2026 build.
+// clamp the trusted window to [host - ring, host]. Everything build-specific
+// (the function, the two offsets, the ring size) was read from the September
+// 2026 build; see PROVENANCE.
 //
 // SAFETY. This module is ON by default (T7_ENABLE_RELIABLEACK_FIX defaults to 1
 // below); define it to 0 in the build to ship without it. The four constants
@@ -84,6 +85,40 @@ namespace reliable_ack_fix
 		}
 		return true;
 	}
+
+	// The engine's own receive-side guard, replicated. It computes the gap as a
+	// SIGNED 32-bit subtraction and drops the client (EXE_LOSTRELIABLECOMMANDS)
+	// when it exceeds the ring. Modelled here with unsigned wrap so the
+	// two's-complement overflow matches the original asm exactly.
+	//
+	// Why it matters: the detour does not need to pre-empt every out-of-window
+	// acknowledge, only the ones this guard MISSES. A plain gap wider than the
+	// ring (an honest client that fell too far behind) is caught here, so the
+	// engine drops it cleanly; stepping in front of that would leave the client
+	// neither served nor dropped - wedged. The one case the signed subtraction
+	// misses is a hostile acknowledge near INT_MIN, where the gap wraps back
+	// under the bound; ack_in_window catches that, and only that needs the
+	// detour's own drop.
+	inline bool engine_guard_catches(std::int32_t reliableSequence,
+		std::int32_t reliableAcknowledge,
+		std::int32_t maxReliableCommands)
+	{
+		const std::int32_t gap = static_cast<std::int32_t>(
+			static_cast<std::uint32_t>(reliableSequence) -
+			static_cast<std::uint32_t>(reliableAcknowledge));
+		return gap > maxReliableCommands;
+	}
+
+	// The detour's actual decision: drop the ring walk ourselves only when the
+	// acknowledge is out of window AND the engine's own guard would not catch
+	// it. Pure, so the unit test pins exactly what the live detour does.
+	inline bool should_drop(std::int32_t reliableSequence,
+		std::int32_t reliableAcknowledge,
+		std::int32_t maxReliableCommands)
+	{
+		return !ack_in_window(reliableSequence, reliableAcknowledge, maxReliableCommands)
+			&& !engine_guard_catches(reliableSequence, reliableAcknowledge, maxReliableCommands);
+	}
 }
 
 // Enabled by default on every supported build. The fix only ever READS the two
@@ -103,10 +138,10 @@ namespace reliable_ack_fix
 
 namespace reliable_ack_fix
 {
-	// ---- BLANK 1 --------------------------------------------------------------
+	// ---- consumer function ---------------------------------------------------
 	// The host-side function that consumes a client's reliable acknowledge - the
-	// one that reads it off the client and walks/trims the reliable-command ring.
-	// In the idTech/CoD lineage this is SV_ExecuteClientMessage(client*, msg*).
+	// one that reads it off the client and walks/trims the reliable-command ring
+	// (SV_UpdateServerCommandsToClient here; see PROVENANCE).
 	//
 	// Hook the CONSUMER, not the raw message parser: this detour reads the
 	// acknowledge back out of the client struct, so it must run at a point where
@@ -125,14 +160,14 @@ namespace reliable_ack_fix
 		#define T7_RELIABLEACK_CONSUMER_RVA 0x21FF7C0  // SV_UpdateServerCommandsToClient; Feb RVA (= live Sep 0x21FF100 + 0x6C0)
 	#endif
 	#if T7_RELIABLEACK_CONSUMER_RVA == 0
-		#error "reliableAck fix enabled but T7_RELIABLEACK_CONSUMER_RVA is unset - fill it from IDA (February-2026 RVA)."
+		#error "reliableAck fix enabled but T7_RELIABLEACK_CONSUMER_RVA is 0 - it needs the consumer's February-2026 RVA."
 	#endif
 
-	// ---- BLANKS 2 & 3 ---------------------------------------------------------
+	// ---- counter offsets ------------------------------------------------------
 	// Byte offsets of the two counters inside the per-client host struct (no
-	// client_t exists in this tree yet - read them off the struct in IDA). Both
-	// are 32-bit signed ints in the lineage; if this build widened them, change
-	// the reads in hkReliableAckConsumer to match.
+	// client_t exists in this tree; they were read off the struct in IDA). Both
+	// are 32-bit signed ints; if a build widened them, change the reads in
+	// hkReliableAckConsumer to match.
 	#ifndef T7_RELIABLEACK_OFF_SEQUENCE
 		#define T7_RELIABLEACK_OFF_SEQUENCE 0x5030
 	#endif
@@ -140,19 +175,19 @@ namespace reliable_ack_fix
 		#define T7_RELIABLEACK_OFF_ACKNOWLEDGE 0x5034
 	#endif
 	#if T7_RELIABLEACK_OFF_SEQUENCE == 0 || T7_RELIABLEACK_OFF_ACKNOWLEDGE == 0
-		#error "reliableAck fix: fill the client-struct field offsets T7_RELIABLEACK_OFF_SEQUENCE / _ACKNOWLEDGE from IDA."
+		#error "reliableAck fix: the client-struct field offsets T7_RELIABLEACK_OFF_SEQUENCE / _ACKNOWLEDGE cannot be 0."
 	#endif
 
-	// ---- BLANK 4 --------------------------------------------------------------
-	// The ring size (MAX_RELIABLE_COMMANDS). A power of two in the lineage,
-	// historically 128. Confirm it against this build: the ring index is masked
+	// ---- ring size ------------------------------------------------------------
+	// The ring size (MAX_RELIABLE_COMMANDS), 128 on this build. Re-confirm it on
+	// any new build: the ring index is masked
 	// with (size - 1), so a value larger than the real ring re-opens the exact
 	// out-of-bounds this guard is meant to close.
 	#ifndef T7_RELIABLEACK_MAX_RELIABLE_COMMANDS
 		#define T7_RELIABLEACK_MAX_RELIABLE_COMMANDS 128
 	#endif
 	#if T7_RELIABLEACK_MAX_RELIABLE_COMMANDS == 0
-		#error "reliableAck fix: fill T7_RELIABLEACK_MAX_RELIABLE_COMMANDS from IDA (the reliable-command ring size)."
+		#error "reliableAck fix: T7_RELIABLEACK_MAX_RELIABLE_COMMANDS cannot be 0 (the reliable-command ring size)."
 	#endif
 
 	// ---- signature -----------------------------------------------------------
@@ -178,13 +213,15 @@ namespace reliable_ack_fix
 			const std::int32_t reliableAcknowledge =
 				*reinterpret_cast<const std::int32_t*>(base + T7_RELIABLEACK_OFF_ACKNOWLEDGE);
 
-			if (!ack_in_window(reliableSequence, reliableAcknowledge,
+			if (should_drop(reliableSequence, reliableAcknowledge,
 				T7_RELIABLEACK_MAX_RELIABLE_COMMANDS))
 			{
-				// Drop, don't process - the house rule hkCL_ConnectionlessCMD
-				// already follows: a hostile message is rejected rather than
-				// passed through. A desync on a lying client is acceptable; an
-				// out-of-bounds walk on the host is not.
+				// Only the case the engine's own guard misses (the INT_MIN
+				// overflow) reaches here: drop it, as the house rule in
+				// hkCL_ConnectionlessCMD already does with hostile input. Every
+				// over-ring acknowledge the engine DOES catch is left to the
+				// original below, so the engine drops that client cleanly
+				// instead of our returning early and wedging it.
 				//
 				// Alternative, once the offsets are VERIFIED and you would rather
 				// not desync honest-but-lagged clients: clamp instead of drop -

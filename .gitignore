@@ -12,4 +12,12 @@
 
 # Local tooling / symbol dumps
 stock-symbols/
-tools/
+
+# The stats tooling itself is tracked (the baked headers in src/ are generated
+# by tools/stats and should be reproducible from the repo), but its heavy and
+# machine-specific artifacts are not: built binaries, raw memory dumps and the
+# Python cache.
+tools/stats/t7scan.exe
+tools/stats/__pycache__/
+tools/stats/dumps_zm/
+*.bin

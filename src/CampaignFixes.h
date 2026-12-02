@@ -2,5 +2,5 @@
 
 namespace campaign_fixes
 {
-    void InstallHooks();
+	void InstallHooks();
 }

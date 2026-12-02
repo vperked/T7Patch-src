@@ -89,20 +89,20 @@ namespace
 
 namespace loot_spin
 {
-	void RequestSpins(int count, int intervalMs)
+	bool RequestSpins(int count, int intervalMs)
 	{
 		if (count <= 0)
 		{
 			g_remaining.store(0, std::memory_order_release);
 			setReport("spinning stopped");
-			return;
+			return true;
 		}
 
 		const Capture capture = Last();
 		if (!capture.valid())
 		{
 			setReport("no spin captured yet - spin the factory once by hand first");
-			return;
+			return false;
 		}
 
 		g_done.store(0, std::memory_order_release);
@@ -112,6 +112,7 @@ namespace loot_spin
 		g_remaining.store(count > kMaximumSpins ? kMaximumSpins : count,
 			std::memory_order_release);
 		g_nextTick.store(0, std::memory_order_release);
+		return true;
 	}
 
 	void DrainPending()

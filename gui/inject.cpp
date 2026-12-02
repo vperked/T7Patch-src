@@ -211,6 +211,12 @@ namespace inject
 			{
 				return 0;
 			}
+			const DWORD mappedBytes = GetFileSize(file, nullptr);
+			if (mappedBytes == INVALID_FILE_SIZE || mappedBytes < sizeof(IMAGE_DOS_HEADER))
+			{
+				CloseHandle(file);
+				return 0;
+			}
 			const HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
 			CloseHandle(file);
 			if (!mapping)
@@ -229,7 +235,9 @@ namespace inject
 			if (dos->e_magic == IMAGE_DOS_SIGNATURE)
 			{
 				const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-				if (nt->Signature == IMAGE_NT_SIGNATURE &&
+				if (dos->e_lfanew > 0 &&
+					static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) <= mappedBytes &&
+					nt->Signature == IMAGE_NT_SIGNATURE &&
 					nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
 				{
 					const IMAGE_SECTION_HEADER* sections = IMAGE_FIRST_SECTION(nt);
@@ -245,7 +253,11 @@ namespace inject
 								? sections[i].Misc.VirtualSize : sections[i].SizeOfRawData;
 							if (rva >= start && rva < start + size)
 							{
-								return base + sections[i].PointerToRawData + (rva - start);
+								// Only what the file really holds: a section table
+								// that points past the end is not followed.
+								const std::size_t offset = static_cast<std::size_t>(
+									sections[i].PointerToRawData) + (rva - start);
+								return offset < mappedBytes ? base + offset : nullptr;
 							}
 						}
 						return nullptr;
@@ -263,7 +275,7 @@ namespace inject
 							const auto* functions = reinterpret_cast<const DWORD*>(offsetOf(exports->AddressOfFunctions));
 							if (names && ordinals && functions)
 							{
-								for (DWORD i = 0; i < exports->NumberOfNames; ++i)
+								for (DWORD i = 0; i < exports->NumberOfNames && i < 65536; ++i)
 								{
 									const auto* name = reinterpret_cast<const char*>(offsetOf(names[i]));
 									if (name && strcmp(name, wanted) == 0)
@@ -397,6 +409,13 @@ namespace inject
 
 	std::wstring Gate::describe() const
 	{
+		// A default-constructed gate (the game is not running, so readGate was
+		// never called) has no build name. Saying the build is unsupported there
+		// is wrong and confusing - there is no build to judge yet.
+		if (build.empty())
+		{
+			return L"Black Ops III is not running";
+		}
 		if (!buildSupported)
 		{
 			return L"Game build " + build + L" - the patch does not target it";
@@ -426,12 +445,13 @@ namespace inject
 		const DWORD length = GetModuleFileNameW(nullptr, self, MAX_PATH);
 		const std::wstring directory = (length && length < MAX_PATH) ? parentOf(self) : L".";
 
+		// Beside this exe, or in the project layout around it. Never relative to
+		// the working directory: whatever DLL answered to that name would be
+		// loaded into the game, and its DllMain runs before any check here.
 		const std::wstring candidates[] = {
 			directory + L"\\" + kPatchDllName,
 			parentOf(directory) + L"\\build\\" + kPatchDllName,
 			parentOf(directory) + L"\\" + kPatchDllName,
-			std::wstring(L"build\\") + kPatchDllName,
-			kPatchDllName,
 		};
 		for (const std::wstring& candidate : candidates)
 		{

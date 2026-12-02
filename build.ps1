@@ -44,6 +44,8 @@ foreach ($tool in "gcc", "g++") {
 # Before the binaries, not after: a broken check is worth knowing about in
 # seconds rather than at the end of a full build, and a failure throws, so there
 # is no way to build past it and ship the result.
+# A release is only as good as its checks, and they take seconds.
+if ($Load) { $Test = $true }
 if ($Test) {
     New-Item -ItemType Directory -Force "build" | Out-Null
     $testSources = Get-ChildItem "tests\*_test.cpp" | Sort-Object Name
@@ -144,7 +146,7 @@ New-Item -ItemType Directory -Force $dllObjDir | Out-Null
 Get-ChildItem $dllObjDir -Filter *.o -ErrorAction SilentlyContinue | Remove-Item
 
 $cxxFlags = @("-std=c++20", "-O2", "-Wall", "-Wno-attributes", "-Wno-unknown-pragmas",
-    "-Wno-unused-variable", "-fno-strict-aliasing",
+    "-fno-strict-aliasing",
     "-D_CRT_SECURE_NO_WARNINGS", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX")
 $ccFlags = @("-O2", "-Wall", "-Wno-attributes", "-Wno-unused-function")
 

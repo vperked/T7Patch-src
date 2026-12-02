@@ -100,7 +100,9 @@ for a profile write. The server may honour it, ignore it, or clear it at the
 next sync — check the factory in game. If you want gobblegums for certain, set
 `gumspin` in `t7patch.conf` instead: it replays a factory spin you have already
 made, which spends divinium you really have and leaves you really holding the
-gum.
+gum. A run starts when `gumspin` or `gumspin_interval` changes, not on every
+edit of the file; to repeat a run with the same numbers, set `gumspin=0` and
+back.
 
 Writing to your profile needs the patch running, because the patch is the part
 that does the writing. The Activity box shows what the patch reported back.
@@ -280,9 +282,10 @@ Anything else in the file counts as `auto`. The tree layouts and stat names
 .\build.ps1 -Test    # run the checks in tests\ first, then build
 ```
 
-`-Test` compiles and runs `tests\stats_path_check_test.cpp`, which
-exercises `src\StatsPathCheck.h` against the baked schema: that header needs no
-game, so the checks run on the spot. They go first and a failure throws, so a
+`-Test` compiles and runs every `tests\*_test.cpp`: `stats_path_check_test.cpp`
+exercises `src\StatsPathCheck.h` against the baked schema, and
+`reliable_ack_test.cpp` pins the window test in `src\ReliableAckFix.h`. Neither
+header needs the game, so the checks run on the spot. `-Load` runs them too. They go first and a failure throws, so a
 broken check cannot be built past. Most of the cases are there to keep the paths
 the patch itself writes — calling cards, stat edits, rank setting, per-map
 stats, liquid divinium — accepted, because a check that wrongly refuses one of

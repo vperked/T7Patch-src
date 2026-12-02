@@ -44,7 +44,7 @@
 // shift (GameBuild.h), so the February RVAs are the same.
 
 #include "framework.h"
-#include "StatsSchema.h"
+#include "StatsPathCheck.h"
 
 #include <atomic>
 #include <cstddef>
@@ -71,6 +71,15 @@ namespace stats_ddl
 
 	inline Component Name(const char* name) { return Component{ name, 0 }; }
 	inline Component Index(int index) { return Component{ nullptr, index }; }
+
+	// The game's own accessors on a cursor Walk() produced. Observed at live
+	// RVAs 0x24A8DC0 (get) and 0x24A9800 (set) on the September build; these
+	// are the February RVAs, which REBASE maps. Shared by the stats writer and
+	// the dump so there is one definition of each.
+	using ReadUIntFn = unsigned int(__fastcall*)(void* cursor, void* context);
+	using WriteUIntFn = __int64(__fastcall*)(void* cursor, void* context, int value);
+	inline const auto ReadUInt = reinterpret_cast<ReadUIntFn>(REBASE(0x24A9480));
+	inline const auto WriteUInt = reinterpret_cast<WriteUIntFn>(REBASE(0x24A9EC0));
 
 	namespace detail
 	{
@@ -170,6 +179,28 @@ namespace stats_ddl
 		case Tree::Cp: return "cp";
 		case Tree::Auto:
 		default:       return "auto";
+		}
+	}
+
+	// The baked schema for `tree`, for the checks and the dump. False for Auto
+	// (nothing recognised) and for a tree this build carries no schema for.
+	inline bool SchemaFor(Tree tree, stats_check::SchemaTables& out)
+	{
+		switch (tree)
+		{
+		case Tree::Mp:
+			out = { kMpMembers, kMpStructs, static_cast<int>(std::size(kMpStructs)) };
+			return true;
+		case Tree::Zm:
+			out = { kZmMembers, kZmStructs, static_cast<int>(std::size(kZmStructs)) };
+			return true;
+#ifdef T7_HAVE_CP_SCHEMA
+		case Tree::Cp:
+			out = { kCpMembers, kCpStructs, static_cast<int>(std::size(kCpStructs)) };
+			return true;
+#endif
+		default:
+			return false;
 		}
 	}
 

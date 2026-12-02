@@ -81,6 +81,13 @@
     <ClInclude Include="src\LootSpin.h" />
     <ClInclude Include="src\StatsEditor.h" />
     <ClInclude Include="src\StatsSchema.h" />
+    <ClInclude Include="src\StatsDdl.h" />
+    <ClInclude Include="src\StatsPathCheck.h" />
+    <ClInclude Include="src\StatsKeys.h" />
+    <ClInclude Include="src\StatsKeysCp.h" />
+    <ClInclude Include="src\StatsKeysZm.h" />
+    <ClInclude Include="src\ReliableAckFix.h" />
+    <ClInclude Include="src\ReportLog.h" />
     <ClInclude Include="src\structs.h" />
     <ClInclude Include="third_party\minhook\include\MinHook.h" />
   </ItemGroup>

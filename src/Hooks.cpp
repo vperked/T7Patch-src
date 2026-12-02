@@ -13,6 +13,7 @@ void* pOriginalGSFailure = nullptr;
 
 namespace hooks {
 
+#if SPOOF_RANKED
 	// From Scropts-QOL: call sites of Mods_IsModsLoaded that must see "no mods".
 	constexpr uintptr_t isModLoadedAddrs[] =
 	{
@@ -41,6 +42,7 @@ namespace hooks {
 
 		return (uintptr_t)returnAddress;
 	}
+#endif  // SPOOF_RANKED
 
 	namespace functions
 	{
@@ -108,7 +110,6 @@ namespace hooks {
 				if (userObj)
 				{
 					*((BYTE*)userObj + 13) = 1;
-					*((BYTE*)userObj + 12) |= 0;
 					*((DWORD*)userObj + 4) |= 8u;
 				}
 				return true;
@@ -159,7 +160,12 @@ namespace hooks {
 		bool hkLive_UserGetName(ControllerIndex_t controllerIndex, char* buf, int bufSize) {
 
 			// Skip the original lookup and read the name straight from
-			// Live_Base_UserGetName.
+			// Live_Base_UserGetName. Memset takes an unsigned size, so a
+			// non-positive one has to be refused here, not passed through.
+			if (!buf || bufSize <= 0)
+			{
+				return false;
+			}
 			Memset(buf, 0, bufSize);
 			Live_Base_UserGetName((UINT8*)buf, bufSize, 1);
 
@@ -361,7 +367,19 @@ namespace hooks {
 			stats_editor::DrainPending();
 #endif
 
-			char input[4096]{};
+			// Almost every string passes through here untouched, so look before
+			// copying: one that fits and has no `$(` goes straight to the game
+			// (what the copy below would have passed on, byte for byte) without
+			// zeroing and filling 4 KB first.
+			constexpr std::size_t kInputCapacity = 4096;
+			if (source && strnlen(source, kInputCapacity) < kInputCapacity &&
+				!strstr(source, "$("))
+			{
+				return UI_DoModelStringReplacement(controllerIndex, element,
+					source, dest, destSize);
+			}
+
+			char input[kInputCapacity];
 			t7::copy_string(input, source);
 			const int max = static_cast<int>(strlen(input));
 
@@ -815,37 +833,31 @@ namespace hooks {
 			return UI_Model_AllocateNode(ancestorIndex, path, persistent);
 		}
 
-		// From Scropts-QOL
+#if SPOOF_RANKED
+		// From Scropts-QOL. Only hooked when the ranked spoof is built in: with
+		// it off these would just call the original from ~20 call sites.
 		bool hkMods_IsModsLoaded()
 		{
+			void* ret = T7_RETURN_ADDRESS();
+			uintptr_t callsite = GetCallsiteFromReturn(ret);
+			uintptr_t relativeCall = bo3::february_rva(callsite);
 
-			#if SPOOF_RANKED
-
-				void* ret = T7_RETURN_ADDRESS();
-				uintptr_t callsite = GetCallsiteFromReturn(ret);
-				uintptr_t relativeCall = bo3::february_rva(callsite);
-
-				for (auto addr : isModLoadedAddrs)
+			for (auto addr : isModLoadedAddrs)
+			{
+				if (relativeCall == addr)
 				{
-					if (relativeCall == addr)
-					{
-						return false;
-					}
+					return false;
 				}
-
-			#endif
+			}
 
 			return Mods_IsModsLoaded();
 		}
 
-		bool hkMods_IsModsLoaded_1() 
+		bool hkMods_IsModsLoaded_1()
 		{
-			#if SPOOF_RANKED
-				return false;
-			#endif
-
-			return Mods_IsModsLoaded_1();
+			return false;
 		}
+#endif  // SPOOF_RANKED
 
 		// Watches a real factory spin so the arguments can be replayed later.
 		// Passes everything through untouched.
@@ -881,8 +893,21 @@ namespace hooks {
 
 	namespace
 	{
-		constexpr std::size_t LobbyVTableSize = 50;
+		// The copy must be long enough that every slot the game ever dispatches
+		// through this object lands inside it; a shorter copy would read past
+		// the array when the game calls a higher slot. The demonware lobby
+		// vtable on this build has 51 methods: verified against the live object
+		// in the September 2026 dump, where *(*(DW_LOBBY) + 1384) points at a
+		// table of 51 consecutive code pointers (slots 0..50), with slot 51
+		// being the next object's data, not a method. (It was 50 here before,
+		// one short - slot 50 is a real method, so a dispatch through it read
+		// past the copy.) Re-confirm the count against a new binary.
+		constexpr std::size_t LobbyVTableSize = 51;
 		constexpr std::size_t InstantMessageSlot = 192 / sizeof(uintptr_t);
+		// The slot we overwrite has to be inside the copy, or the write below is
+		// itself out of bounds.
+		static_assert(InstantMessageSlot < LobbyVTableSize,
+			"InstantMessageSlot must be inside the copied vtable");
 		uintptr_t** g_lobbyVTableSlot = nullptr;
 		uintptr_t* g_originalLobbyVTable = nullptr;
 		uintptr_t g_lobbyVTableCopy[LobbyVTableSize] = {};
@@ -972,8 +997,10 @@ namespace hooks {
 		T7_HOOK(0x1E06110, hkLiveEntitlements_IsEntitlementActiveForController, LiveEntitlements_IsEntitlementActiveForController);
 		T7_HOOK(0x1DFC580, hkLiveInventory_AreExtraSlotsPurchased, LiveInventory_AreExtraSlotsPurchased);
 		T7_HOOK(0x1DFDFE0, hkLiveInventory_IsValid, LiveInventory_IsValid);
+#if SPOOF_RANKED
 		T7_HOOK(0x20C8F60, hkMods_IsModsLoaded, Mods_IsModsLoaded);
 		T7_HOOK(0x20C9AE0, hkMods_IsModsLoaded_1, Mods_IsModsLoaded_1);
+#endif
 		T7_HOOK(0x1E760B0, hkLoot_BuyCrate, Loot_BuyCrate);
 		T7_HOOK(0x1E77490, hkLoot_SpendVials, Loot_SpendVials);
 

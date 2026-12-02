@@ -272,6 +272,9 @@ struct Msg_InfoResponse
 static_assert(sizeof(netadr_t) == 0x10, "netadr_t layout");
 static_assert(sizeof(msg_t) == 0x38, "msg_t layout");
 static_assert(offsetof(LobbyMsg, msgType) == 0x38, "LobbyMsg layout");
+// Protection's lobby-message snapshot copies up to the end of the last field
+// (sizeof is 0x48: the struct is 8-aligned, so 4 bytes of tail padding).
+static_assert(offsetof(LobbyMsg, packageType) + sizeof(__int32) == 0x44, "LobbyMsg layout");
 static_assert(offsetof(InfoResponseLobby, lobbyParams) == 0x70, "InfoResponseLobby layout");
 static_assert(sizeof(InfoResponseLobby) == 0xA0, "InfoResponseLobby layout");
 

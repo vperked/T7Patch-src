@@ -52,7 +52,7 @@ namespace loot_spin
 
 	// Queues `count` replays of the captured spin, `intervalMs` apart. Safe
 	// from any thread; a count of 0 cancels a run in progress.
-	void RequestSpins(int count, int intervalMs);
+	bool RequestSpins(int count, int intervalMs);
 
 	// Performs queued spins. Must be called on a game thread.
 	void DrainPending();

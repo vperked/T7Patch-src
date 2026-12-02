@@ -19,8 +19,24 @@
 
 #include "StatsSchema.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
+
+// The DdlMember::type codes, as StatsSchema.h documents them.
+namespace ddl_type
+{
+	inline constexpr int Byte = 0;
+	inline constexpr int Ushort = 1;
+	inline constexpr int Uint = 2;
+	inline constexpr int Int = 3;
+	inline constexpr int Uint64 = 4;
+	inline constexpr int Float = 5;
+	inline constexpr int Fixed = 6;
+	inline constexpr int String = 7;
+	inline constexpr int Struct = 8;
+	inline constexpr int Pad = 10;
+}
 
 namespace stats_check
 {
@@ -132,11 +148,18 @@ namespace stats_check
 		const auto open = body.find('[');
 		if (open == std::string::npos)
 		{
+			// A bracket with no opening one is a typo, not a member name.
+			if (body.find(']') != std::string::npos)
+			{
+				return false;
+			}
 			step.name = body;
 			return true;
 		}
 		const auto close = body.find(']', open);
-		if (close == std::string::npos)
+		// The index has to be the last thing in the component: `name[3]junk` and
+		// `name[3][4]` were read as `name[3]` and the rest silently dropped.
+		if (close == std::string::npos || close + 1 != body.size())
 		{
 			return false;
 		}
@@ -157,7 +180,9 @@ namespace stats_check
 	}
 
 	// Splits `name/name[7]/name` into steps. False when a component does not
-	// parse or there is nothing left after the slashes.
+	// parse, there is nothing left after the slashes, or more than one component
+	// is a `[*]` (one wildcard per entry: two would multiply into a walk of
+	// every combination).
 	inline bool ParsePath(const std::string& pathText, std::vector<PathStep>& out)
 	{
 		out.clear();
@@ -174,6 +199,11 @@ namespace stats_check
 			}
 			PathStep step;
 			if (!ParseStep(piece, step))
+			{
+				return false;
+			}
+			if (step.wildcard && std::any_of(out.begin(), out.end(),
+				[](const PathStep& earlier) { return earlier.wildcard; }))
 			{
 				return false;
 			}
@@ -233,7 +263,7 @@ namespace stats_check
 			{
 				break;
 			}
-			if (member->type != 8 || member->structIndex < 0 ||
+			if (member->type != ddl_type::Struct || member->structIndex < 0 ||
 				member->structIndex >= schema.structCount)
 			{
 				why = "not a struct, so nothing below it";
@@ -242,10 +272,19 @@ namespace stats_check
 			current = &schema.structs[member->structIndex];
 		}
 
+		// A leaf that is an array has to be addressed by element: written as a
+		// whole it would put one number into the array node itself.
+		if (member->count > 1 && !steps.back().indexed)
+		{
+			why = "an array: give an index, or [*]";
+			return nullptr;
+		}
+
 		// Types a uint cannot land in at all. The rest are the user's own
 		// business: 64-bit and float members take the write unbounded, since
 		// the schema records no maximum for them.
-		if (member->type == 7 || member->type == 8 || member->type == 10)
+		if (member->type == ddl_type::String || member->type == ddl_type::Struct ||
+			member->type == ddl_type::Pad)
 		{
 			why = "not a number";
 			return nullptr;

@@ -2,5 +2,5 @@
 
 namespace lua_symbols
 {
-    void InstallHooks();
+	void InstallHooks();
 }

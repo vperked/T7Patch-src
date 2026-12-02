@@ -207,15 +207,32 @@ namespace cfg
 			CreateDirectoryW(directory.c_str(), nullptr);
 		}
 
-		// Written in place: the patch watches this path's timestamp.
-		std::ofstream output(path_.c_str(), std::ios::binary | std::ios::trunc);
-		if (!output.is_open())
+		// Written to a side file and moved over the real one. The patch watches
+		// this path's timestamp and reads the file when it changes, so writing
+		// in place could hand it a half-written file; a move hands it the old
+		// file or the whole new one, and still bumps the timestamp.
+		const std::wstring temporary = path_ + L".tmp";
 		{
+			std::ofstream output(temporary.c_str(), std::ios::binary | std::ios::trunc);
+			if (!output.is_open())
+			{
+				return false;
+			}
+			const std::string contents = text.str();
+			output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+			output.close();
+			if (!output)
+			{
+				DeleteFileW(temporary.c_str());
+				return false;
+			}
+		}
+		if (!MoveFileExW(temporary.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING))
+		{
+			DeleteFileW(temporary.c_str());
 			return false;
 		}
-		const std::string contents = text.str();
-		output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-		return output.good();
+		return true;
 	}
 
 	std::uint64_t Config::modified() const

@@ -8,9 +8,10 @@
 // each category below is a separate choice, plus a free-form list of DDL
 // paths for anything this does not cover.
 //
-// Nothing here writes a file or uploads anything. The game owns when it saves
-// and when it syncs with Demonware; if it does either after this runs, it
-// carries these values with it.
+// The write lands in the game's memory. With `upload` on (the default) it is
+// also pushed to Demonware so it survives the session; with it off the game
+// owns when it saves and syncs, and carries these values with it if it does
+// either after this runs.
 //
 // The write has to happen on a game thread, so Request() only queues it and
 // DrainPending() - called from a hook that already runs on the main thread -
@@ -34,7 +35,8 @@ namespace stats_unlock
 		//   playerstatslist[641]/statvalue=55 ; itemstats[*]/markedold=0
 		//
 		// A component is `name`, `name[index]` or `name[*]`, where `[*]`
-		// repeats until the array runs out. One `[*]` per entry.
+		// repeats until the array runs out. One `[*]` per entry, and an array
+	// member always needs an index or a `[*]`: both are refused otherwise.
 		std::string custom;
 		// Weapon level written when `levels` is on, 0..15.
 		int weaponLevel = 15;

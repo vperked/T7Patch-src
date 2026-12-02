@@ -30,10 +30,6 @@
 //   ElementMember(index,name) a member of element `index` of a struct array
 namespace
 {
-	using DdlGetUInt = unsigned int(__fastcall*)(void* cursor, void* context);
-
-	const auto ReadUInt = reinterpret_cast<DdlGetUInt>(REBASE(0x24A9480));
-
 	using stats_ddl::Cursor;
 	using stats_ddl::Index;
 	using stats_ddl::Name;
@@ -65,7 +61,7 @@ namespace
 	// path, and a uint64 (xuids, session ids) would come back truncated.
 	bool readableType(int type)
 	{
-		return type >= 0 && type <= 3;
+		return type >= ddl_type::Byte && type <= ddl_type::Int;
 	}
 
 	struct Recipe
@@ -138,11 +134,11 @@ namespace
 		for (int j = 0; j < child.memberCount && produced < kMaxPerMember; ++j)
 		{
 			const DdlMember& leaf = members[child.firstMember + j];
-			if (!leaf.name || leaf.type == 10)
+			if (!leaf.name || leaf.type == ddl_type::Pad)
 			{
 				continue;
 			}
-			if (leaf.type == 8)
+			if (leaf.type == ddl_type::Struct)
 			{
 				++job.skippedDeep;   // another struct below: past three steps
 				continue;
@@ -173,58 +169,36 @@ namespace
 	// Trees this build carries a baked schema for.
 	bool hasSchema(stats_ddl::Tree tree)
 	{
-		switch (tree)
-		{
-		case stats_ddl::Tree::Mp:
-		case stats_ddl::Tree::Zm:
-			return true;
-#ifdef T7_HAVE_CP_SCHEMA
-		case stats_ddl::Tree::Cp:
-			return true;
-#endif
-		default:
-			return false;
-		}
+		stats_check::SchemaTables schema;
+		return stats_ddl::SchemaFor(tree, schema);
 	}
 
 	void plan(Job& job)
 	{
 		// plan() only runs for a tree that hasSchema() accepted.
-		const DdlStruct* structs = kMpStructs;
-		const DdlMember* members = kMpMembers;
-		int structCount = static_cast<int>(std::size(kMpStructs));
-		if (job.tree == stats_ddl::Tree::Zm)
-		{
-			structs = kZmStructs;
-			members = kZmMembers;
-			structCount = static_cast<int>(std::size(kZmStructs));
-		}
-#ifdef T7_HAVE_CP_SCHEMA
-		else if (job.tree == stats_ddl::Tree::Cp)
-		{
-			structs = kCpStructs;
-			members = kCpMembers;
-			structCount = static_cast<int>(std::size(kCpStructs));
-		}
-#endif
+		stats_check::SchemaTables schema;
+		stats_ddl::SchemaFor(job.tree, schema);
+		const DdlStruct* structs = schema.structs;
+		const DdlMember* members = schema.members;
+		const int structCount = schema.structCount;
 
 		const DdlStruct& root = structs[0];
 		for (int i = 0; i < root.memberCount; ++i)
 		{
 			const DdlMember& member = members[root.firstMember + i];
-			if (!member.name || member.type == 10)
+			if (!member.name || member.type == ddl_type::Pad)
 			{
 				continue;
 			}
 
-			if (member.type != 8 && !readableType(member.type))
+			if (member.type != ddl_type::Struct && !readableType(member.type))
 			{
 				++job.skippedType;
 				continue;
 			}
 
 			// Plain scalar.
-			if (member.type != 8 && member.count <= 1)
+			if (member.type != ddl_type::Struct && member.count <= 1)
 			{
 				const Step steps[1] = { Step{ StepKind::Member, member.name, 0 } };
 				addRecipe(job, member.name, steps, 1);
@@ -232,7 +206,7 @@ namespace
 			}
 
 			// Leaf array.
-			if (member.type != 8)
+			if (member.type != ddl_type::Struct)
 			{
 				const int limit = member.count < kMaxPerMember ? member.count : kMaxPerMember;
 				for (int k = 0; k < limit; ++k)
@@ -267,11 +241,11 @@ namespace
 				for (int j = 0; j < child.memberCount && produced < kMaxPerMember; ++j)
 				{
 					const DdlMember& leaf = members[child.firstMember + j];
-					if (!leaf.name || leaf.type == 10)
+					if (!leaf.name || leaf.type == ddl_type::Pad)
 					{
 						continue;
 					}
-					if (leaf.type == 8)
+					if (leaf.type == ddl_type::Struct)
 					{
 						++job.skippedDeep;
 						continue;
@@ -336,7 +310,7 @@ namespace
 			}
 			parent = cursors[i].get();
 		}
-		*value = ReadUInt(parent, context);
+		*value = stats_ddl::ReadUInt(parent, context);
 		return true;
 	}
 
@@ -440,8 +414,8 @@ namespace
 		{
 			const std::time_t now = std::time(nullptr);
 			char stamp[32]{};
-			if (std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S",
-				std::localtime(&now)) == 0)
+			const std::tm* local = std::localtime(&now);
+			if (!local || std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", local) == 0)
 			{
 				stamp[0] = 0;
 			}
