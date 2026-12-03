@@ -55,19 +55,18 @@ Press **Save** to apply. The patch picks changes up within a second — no resta
 
 ### Unlocks
 
-**Unlock All** is the big button. It does two separate things:
+**Unlock All** is the big button. It turns on every switch below it and
+writes all of it into your profile: weapons, camos, weapon levels, pro versions,
+unlock flags, music, calling cards and a set of career stats. Everything it
+writes is profile stats, so it stays after you stop using the patch.
 
-- **While the patch is running**, the game is told you own every map pack, DLC
-  weapon, loot item and gobblegum, and that you have the extra custom-class
-  slots. This part only works while the patch is running — it is an answer to a
-  question the game asks, not something stored anywhere. Stop using the patch
-  and it goes back to the truth.
-- **It also writes the unlockable content into your profile** — weapons, camos,
-  weapon levels, pro versions, music and calling cards. That part stays.
+It does not give you DLC map packs, DLC weapons, gobblegums, loot items, extra
+class slots or Liquid Divinium. Those are owned on Activision's servers (or
+bought), and nothing the patch writes reaches them.
 
 > **This cannot be undone.** Writing to your profile is permanent and the game
-> syncs it. Turning Unlock All back off does not remove what was already
-> written. If you care about your current profile, think before you press it.
+> syncs it. There is no button that takes it back out. If you care about
+> your current profile, think before you press it.
 
 If you want less than everything, use the switches below it instead and press
 **Save to my profile**:
@@ -117,12 +116,6 @@ Most people never need this tab. The Unlocks tab covers what it is normally for.
 
 ---
 
-## The in-game key
-
-**F10** toggles Unlock All without leaving the game. It only works while the game
-window has focus. You can change it at the bottom of the settings window, or
-turn it off entirely by setting it to None.
-
 ## Where your settings live
 
 Everything is stored in `t7patch.conf`, a plain text file next to
@@ -130,8 +123,7 @@ Everything is stored in `t7patch.conf`, a plain text file next to
 hand and the running game picks it up within a second. The settings window shows
 the exact path on the Setup tab.
 
-The window also notices changes made elsewhere — the in-game hotkey, or an edit
-you made by hand — while it is open.
+The window also notices edits you make to the file by hand while it is open.
 
 ## When something goes wrong
 
@@ -214,21 +206,22 @@ dereferences a null lobby pointer and takes the game down.
 
 ## Unlock All, precisely
 
-Two mechanisms, often confused:
+There is one mechanism. `stats_unlock` (`src/StatsUnlock.cpp`) writes into the
+live stats DDL tree: `itemstats[*]`, `unlocks[*]`, `musicunlocks[*]`, plus
+anything in the free-form `unlock_custom` list. The game owns when it saves and
+syncs, and carries these values with it when it does.
 
-- `Protection::IsUnlockAllEnabled` is a runtime toggle read by five hooks in
-  `src/Hooks.cpp` — `LiveInventory_GetItemQuantity`,
-  `LiveInventory_AreExtraSlotsPurchased`, `LiveInventory_IsValid`,
-  `LiveEntitlements_IsEntitlementActiveForController` and `UserHasLicenseForApp`.
-  These are answered per query, so nothing about them can persist.
-- `stats_unlock` (`src/StatsUnlock.cpp`) writes into the live stats DDL tree:
-  `itemstats[*]`, `unlocks[*]`, `musicunlocks[*]`, plus anything in the
-  free-form `unlock_custom` list. The game owns when it saves and syncs, and
-  carries these values with it when it does.
+Earlier builds also hooked the game's ownership queries
+(`LiveInventory_*`, `LiveEntitlements_IsEntitlementActiveForController`,
+`UserHasLicenseForApp`) and answered "owned" while the patch ran. That was
+removed: it never persisted, and it made DLC and loot look available when the
+servers did not agree. The `unlockall`, `unlockallkey`, `gumcount` and
+`itemcount` keys in old `t7patch.conf` files are ignored, and the settings
+window drops them the next time it saves.
 
-The settings window's Unlock All drives both. Calling cards and the faked career
-stats go through `unlock_custom`, which accepts `path=value` entries where a
-component may be `name`, `name[index]` or `name[*]`:
+The settings window's Unlock All turns every group on and requests that write.
+Calling cards and the faked career stats go through `unlock_custom`, which accepts
+`path=value` entries where a component may be `name`, `name[index]` or `name[*]`:
 
 ```
 unlock_custom=emblemstats/icons[*]/unlocked=1; playerstatslist[250]/statvalue=23605

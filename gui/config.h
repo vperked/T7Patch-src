@@ -33,12 +33,11 @@ namespace cfg
 		std::string get(const std::string& key, const std::string& fallback = {}) const;
 		// Matches the DLL's parse_flag: leading digits only, and only "1" is on.
 		bool flag(const std::string& key, bool fallback) const;
-		// Matches the DLL's parse_vkey: decimal or 0x hex, 1..0xFF, else 0.
-		int vkey(const std::string& key, int fallback) const;
 
 		void set(const std::string& key, const std::string& value);
 		void setFlag(const std::string& key, bool on);
-		void setVkey(const std::string& key, int virtualKey);
+		// Drops every line with this key.
+		void erase(const std::string& key);
 
 	private:
 		int indexOf(const std::string& key) const;

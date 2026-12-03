@@ -12,101 +12,8 @@ void* pOriginalGSFailure = nullptr;
 
 namespace hooks {
 
-#if SPOOF_RANKED
-	// From Scropts-QOL: call sites of Mods_IsModsLoaded that must see "no mods".
-	constexpr uintptr_t isModLoadedAddrs[] =
-	{
-		0x20EB3C4, 0x20EB3E4, 0x20EB324, 0x20EB2F4, 0x20EAD97,
-		0x13E6A74, 0x15E7EDB, 0x15E87DB, 0x15EBAE9, 0x15F1F29,
-		0x15F1FD9, 0x15F20A0, 0x15F7F60, 0x1A80D1D, 0x1A9AD29,
-		0x1E9432B, 0x1E9C8AE, 0x1EA5669, 0x1EBF6CD, 0x20EAD5D,
-	};
-
-	uintptr_t GetCallsiteFromReturn(void* returnAddress)
-	{
-		uint8_t* ret = (uint8_t*)returnAddress;
-
-		if (ret[-5] == 0xE8)
-		{
-			return (uintptr_t)(ret - 5);
-		}
-
-		for (int i = 1; i <= 16; i++)
-		{
-			if (ret[-i] == 0xE8)
-			{
-				return (uintptr_t)(ret - i);
-			}
-		}
-
-		return (uintptr_t)returnAddress;
-	}
-#endif  // SPOOF_RANKED
-
 	namespace functions
 	{
-
-		__int64 hkLiveInventory_GetItemQuantity(ControllerIndex_t controllerIndex, int itemId) {
-
-			if (Protection::IsUnlockAllEnabled) {
-				// Gobblegum ids, from /gamedata/loot/zmlootitems.csv.
-				const bool isGum = itemId >= 1000000010 && itemId < 1000000200;
-				return isGum ? Protection::SpoofGumCount : Protection::SpoofItemCount;
-			}
-
-			return LiveInventory_GetItemQuantity(controllerIndex, itemId);
-		}
-
-		bool hkLiveInventory_AreExtraSlotsPurchased(ControllerIndex_t controllerIndex) {
-
-			if (Protection::IsUnlockAllEnabled) {
-				return true;
-			}
-
-			return LiveInventory_AreExtraSlotsPurchased(controllerIndex);
-		}
-
-		// Caused uninstalled content to show as available.
-		bool hkLiveInventory_IsValid(ControllerIndex_t controllerIndex) {
-
-			if (Protection::IsUnlockAllEnabled) {
-				return true;
-			}
-
-			return LiveInventory_IsValid(controllerIndex);
-		}
-
-		// Source: /gamedata/store/common/incentives.csv
-		bool hkLiveEntitlements_IsEntitlementActiveForController(ControllerIndex_t controllerIndex, int incentiveId) {
-
-			if (Protection::IsUnlockAllEnabled) {
-				// Invalid / Duplicates
-				if (incentiveId == 29 || incentiveId == 30 || incentiveId == 34) {
-					return false;
-				}
-#if SPOOF_SKIP_CWL
-				if (incentiveId == 21 || incentiveId == 22 || incentiveId == 23) {
-					return false;
-				}
-#endif
-				return true;
-			}
-
-			return LiveEntitlements_IsEntitlementActiveForController(controllerIndex, incentiveId);
-		}
-
-		bool hkUserHasLicenseForApp(__int64 mapInfo, __int64* userObj) {
-			if (Protection::IsUnlockAllEnabled) {
-				if (userObj)
-				{
-					*((BYTE*)userObj + 13) = 1;
-					*((DWORD*)userObj + 4) |= 8u;
-				}
-				return true;
-			}
-
-			return UserHasLicenseForApp(mapInfo, userObj);
-		}
 
 		// With "friends only" on, invites to or from non-friends are ignored so
 		// strangers cannot 'pull' us into lobbies.
@@ -783,32 +690,6 @@ namespace hooks {
 			return UI_Model_AllocateNode(ancestorIndex, path, persistent);
 		}
 
-#if SPOOF_RANKED
-		// From Scropts-QOL. Only hooked when the ranked spoof is built in: with
-		// it off these would just call the original from ~20 call sites.
-		bool hkMods_IsModsLoaded()
-		{
-			void* ret = T7_RETURN_ADDRESS();
-			uintptr_t callsite = GetCallsiteFromReturn(ret);
-			uintptr_t relativeCall = bo3::february_rva(callsite);
-
-			for (auto addr : isModLoadedAddrs)
-			{
-				if (relativeCall == addr)
-				{
-					return false;
-				}
-			}
-
-			return Mods_IsModsLoaded();
-		}
-
-		bool hkMods_IsModsLoaded_1()
-		{
-			return false;
-		}
-#endif  // SPOOF_RANKED
-
 		// Watches a real factory spin so the arguments can be replayed later.
 		// Passes everything through untouched.
 		bool hkLoot_BuyCrate(int controllerIndex, int crateType, unsigned int currencyType)
@@ -942,15 +823,6 @@ namespace hooks {
 		T7_HOOK(0x1E724A0, hkLiveInvites_SendJoinInfo, LiveInvites_SendJoinInfo);
 		T7_HOOK(0x1E72040, hkLiveInvites_JoinMessageAction, LiveInvites_JoinMessageAction);
 		T7_HOOK(0x1EA4E30, hkUI_BrowserOpen, UI_BrowserOpen);
-		T7_HOOK(0x1EAAD60, hkUserHasLicenseForApp, UserHasLicenseForApp);
-		T7_HOOK(0x1DFCC60, hkLiveInventory_GetItemQuantity, LiveInventory_GetItemQuantity);
-		T7_HOOK(0x1E06110, hkLiveEntitlements_IsEntitlementActiveForController, LiveEntitlements_IsEntitlementActiveForController);
-		T7_HOOK(0x1DFC580, hkLiveInventory_AreExtraSlotsPurchased, LiveInventory_AreExtraSlotsPurchased);
-		T7_HOOK(0x1DFDFE0, hkLiveInventory_IsValid, LiveInventory_IsValid);
-#if SPOOF_RANKED
-		T7_HOOK(0x20C8F60, hkMods_IsModsLoaded, Mods_IsModsLoaded);
-		T7_HOOK(0x20C9AE0, hkMods_IsModsLoaded_1, Mods_IsModsLoaded_1);
-#endif
 		T7_HOOK(0x1E760B0, hkLoot_BuyCrate, Loot_BuyCrate);
 		T7_HOOK(0x1E77490, hkLoot_SpendVials, Loot_SpendVials);
 

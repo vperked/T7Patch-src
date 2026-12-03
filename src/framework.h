@@ -115,17 +115,5 @@ inline constexpr std::string_view legit_packets[] = {
 #endif
 #define PATCH_CONFIG_LOCATION "t7patch.conf"
 #define ZBR_WINDOW_TEXT "Call of Duty: Black Ops III (community patch by serious)"
-#define ZBR_VERSION_FULL "Patch 3.19 - updated by perked"
-#define SPOOF_OWNERSHIP false
-#define SPOOF_RANKED false
-
-// "Unlock All" is a runtime toggle (Protection::IsUnlockAllEnabled), not a
-// compile-time flag: it is driven by the t7patch.conf `unlockall` key and by
-// the hotkey below, which the user presses in-game to flip it.
-#define UNLOCK_ALL_DEFAULT false
-#define UNLOCK_ALL_DEFAULT_KEY VK_F10
-#define SPOOF_SKIP_CWL false
-// Defaults for the spoofed amounts; t7patch.conf overrides them.
-#define SPOOF_GUM_COUNT 255
-#define SPOOF_ITEM_COUNT 1
+#define ZBR_VERSION_FULL "Patch 3.20 - updated by perked"
 #define UNLOCK_WEAPON_LEVEL 15

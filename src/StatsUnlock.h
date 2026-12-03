@@ -2,11 +2,9 @@
 
 // Writes unlocks into the running game's stats DDL.
 //
-// This is a different thing from Protection::IsUnlockAllEnabled, which only
-// lies to the game's ownership queries. Here the stats tree the game is
-// actually holding gets modified, and what gets written is up to the user:
-// each category below is a separate choice, plus a free-form list of DDL
-// paths for anything this does not cover.
+// The stats tree the game is actually holding gets modified, and what gets
+// written is up to the user: each category below is a separate choice, plus
+// a free-form list of DDL paths for anything this does not cover.
 //
 // The write lands in the game's memory. With `upload` on (the default) it is
 // also pushed to Demonware so it survives the session; with it off the game
@@ -30,13 +28,22 @@ namespace stats_unlock
 		bool pro = true;      // itemstats[*]/isproversionunlocked[*]
 		bool bits = true;     // unlocks[*]
 		bool music = true;    // musicunlocks[*]
+		// Camo progress: every camo challenge counter in the tree, which is what
+		// gold, diamond and dark matter are gated on. The camos that come with
+		// weapon level are `levels`, not this.
+		bool camos = false;
+		// Campaign missions: completed on every difficulty, with the accolades
+		// and collectibles that go with them. Campaign tree only.
+		bool missions = false;
 		// Anything else, as `path=value` entries separated by ';' or ',':
 		//
 		//   playerstatslist[641]/statvalue=55 ; itemstats[*]/markedold=0
 		//
 		// A component is `name`, `name[index]` or `name[*]`, where `[*]`
-		// repeats until the array runs out. One `[*]` per entry, and an array
-		// member always needs an index or a `[*]`: both are refused otherwise.
+		// repeats until the array runs out. More than one `[*]` is allowed, so a
+		// nested array is reachable in one entry, up to a cap on how many leaves
+		// the entry covers (stats_check::kMaxExpansion). An array member always
+		// needs an index or a `[*]`: it is refused otherwise.
 		std::string custom;
 		// Weapon level written when `levels` is on, 0..15.
 		int weaponLevel = 15;

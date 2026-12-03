@@ -60,6 +60,19 @@ namespace t7
 			append_unlock_log(logPrefix_ + text, debugPrefix_ + text);
 		}
 
+		// Like set(), but always logs, even when the text matches the last
+		// line. For outcomes: the settings window waits for a new log line
+		// after every write it asks for, and two writes can end with the same
+		// summary.
+		void announce(const std::string& text)
+		{
+			{
+				const ExclusiveLock lock(lock_);
+				text_ = text;
+			}
+			append_unlock_log(logPrefix_ + text, debugPrefix_ + text);
+		}
+
 		std::string get() const
 		{
 			const SharedLock lock(lock_);

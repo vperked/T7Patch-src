@@ -70,13 +70,32 @@ namespace
 	std::atomic<unsigned long long> g_nextAttemptTick{ 0 };
 	constexpr unsigned kMaxAttempts = 180;
 	constexpr unsigned long long kRetryIntervalMs = 1000;
-	// The report logs only changes, and to disk too because the settings window
-	// reads it back (OutputDebugString is invisible without a debugger attached).
+	// The report goes to disk too because the settings window reads it back
+	// (OutputDebugString is invisible without a debugger attached), and the
+	// window expects a new line for every write it asks for. So outcomes are
+	// always logged, as is the first status of each request; only a status
+	// repeated while one request retries is held back, which keeps the once-a-
+	// second "waiting for the stats tree" from filling the log.
 	t7::StatusReport g_report{ "not run yet", "unlocks: " };
+	std::atomic<bool> g_freshRequest{ false };
 
-	void setReport(const std::string& text)
+	enum class Report
 	{
-		g_report.set(text);
+		Status,    // may repeat while a request retries; logged when it changes
+		Outcome,   // how a request ended; always logged
+	};
+
+	void setReport(const std::string& text, Report kind = Report::Outcome)
+	{
+		const bool fresh = g_freshRequest.exchange(false, std::memory_order_acq_rel);
+		if (kind == Report::Outcome || fresh)
+		{
+			g_report.announce(text);
+		}
+		else
+		{
+			g_report.set(text);
+		}
 	}
 
 	// parent -> named member (a scalar or a whole array).
@@ -132,10 +151,17 @@ namespace
 
 	// Walks `steps` from `parent`, writing `value` at the end. A wildcard step
 	// repeats until the array runs out, which is also what bounds it.
+	//
+	// `budget` is the number of leaves this entry may still write, shared across
+	// the whole walk and decremented as it goes. Nested wildcards multiply, so a
+	// per-level cap would not bound them: two levels of 4096 is sixteen million
+	// walks. The schema check in ResolveSteps already refuses an entry that
+	// covers more than kMaxExpansion leaves, but it cannot run on a tree the
+	// patch failed to identify, and this is what holds in that case.
 	int applyPath(const WriteTarget& target, void* parent, const std::vector<PathStep>& steps,
-		std::size_t position, unsigned int value)
+		std::size_t position, unsigned int value, int& budget)
 	{
-		if (position >= steps.size())
+		if (position >= steps.size() || budget <= 0)
 		{
 			return 0;
 		}
@@ -146,6 +172,10 @@ namespace
 
 		const auto visit = [&](Cursor& cursor)
 		{
+			if (budget <= 0)
+			{
+				return;
+			}
 			if (last)
 			{
 				// Through writeLeaf, not stats_ddl::WriteUInt: the frontend may read
@@ -156,10 +186,11 @@ namespace
 				// the old value in a menu that had read the other copy.
 				writeLeaf(target, cursor, static_cast<int>(value));
 				++writes;
+				--budget;
 			}
 			else
 			{
-				writes += applyPath(target, cursor.get(), steps, position + 1, value);
+				writes += applyPath(target, cursor.get(), steps, position + 1, value, budget);
 			}
 		};
 
@@ -184,7 +215,7 @@ namespace
 			// Wildcard: stop at the first index the tree refuses, capped so a
 			// mis-typed path cannot spin.
 			constexpr int kWildcardCap = 4096;
-			for (int index = 0; index < kWildcardCap; ++index)
+			for (int index = 0; index < kWildcardCap && budget > 0; ++index)
 			{
 				Cursor cursor;
 				if (!walkElement(parent, cursor, step.name.c_str(), index))
@@ -278,7 +309,8 @@ namespace
 				}
 			}
 
-			const int entryWrites = applyPath(target, root, steps, 0, value);
+			int budget = static_cast<int>(stats_check::kMaxExpansion);
+			const int entryWrites = applyPath(target, root, steps, 0, value, budget);
 			if (entryWrites == 0)
 			{
 				++outcome.emptyEntries;
@@ -290,6 +322,86 @@ namespace
 			outcome.writes += entryWrites;
 		}
 		return outcome;
+	}
+
+	// ------------------------------------------------------------------
+	// The categories that are written as paths
+	//
+	// Camos and campaign missions are reached by path rather than by a walk
+	// written out here, so they go through the same checked writer the user's
+	// own unlock_custom entries do: one place that parses, resolves against the
+	// schema, bounds the value and counts what landed.
+	//
+	// Each tree is given only the paths it actually has. A path the tree does
+	// not have would come back as a refused entry and be reported as a mistake
+	// in the user's own list, which it is not.
+	// ------------------------------------------------------------------
+
+	// Camo progress. The camos that come with weapon level are the `levels`
+	// category; gold comes off each weapon's own camo challenges, and diamond
+	// and dark matter off the global challenge trackers (`ar_famas_gold`,
+	// `all_diamond_weapons` and the rest of playerstatslist). Those are all
+	// counters the game compares against the challenge's target, so each goes
+	// to the maximum its member holds.
+	//
+	// Only `challengevalue` is written, never the `statvalue` beside it in the
+	// same struct: statvalue is the weapon's real counter - kills, headshots -
+	// and maxing it would leave every weapon claiming four billion kills.
+	std::string camoSpec(stats_ddl::Tree tree)
+	{
+		// In all three trees.
+		std::string spec =
+			"itemstats[*]/stats[*]/challengevalue=65535;"
+			"attachments[*]/stats[*]/challengevalue=65535;"
+			"playerstatslist[*]/challengevalue=65535";
+		if (tree == stats_ddl::Tree::Mp)
+		{
+			// Specialist challenges, which gate the specialist outfits.
+			spec += ";specialiststats[*]/stats[*]/challengevalue=65535";
+		}
+		if (tree == stats_ddl::Tree::Cp)
+		{
+			// The campaign tree keeps a flag per item beside the counters.
+			spec += ";itemstats[*]/challengecompleted[*]=1";
+		}
+		return spec;
+	}
+
+	// Campaign missions: completed on every difficulty, with the accolades and
+	// collectibles that go with them, plus the campaign-wide flags.
+	//
+	// Campaign only, and keyed on the tree rather than written everywhere and
+	// left to fail, because `playerstatsbymap` exists in the zombies tree too
+	// as a different struct - the per-map zombies stats the Maps tab writes.
+	// Writing this blind would put mission flags into those.
+	//
+	// `lastcompleteddifficulty` is the one cosmetic entry here: it records what
+	// the mission was last finished on, and 5 is the last of the six the array
+	// holds. The flags in `completeddifficulties` are what the menu reads.
+	std::string missionSpec(stats_ddl::Tree tree)
+	{
+		if (tree != stats_ddl::Tree::Cp)
+		{
+			return {};
+		}
+		return
+			"playerstatsbymap[*]/hasbeencompleted=1;"
+			"playerstatsbymap[*]/completeddifficulties[*]=1;"
+			"playerstatsbymap[*]/previouscompleteddifficulties[*]=1;"
+			"playerstatsbymap[*]/receivedxpfordifficulty[*]=1;"
+			"playerstatsbymap[*]/previousreceivedxpfordifficulty[*]=1;"
+			"playerstatsbymap[*]/lastcompleteddifficulty=5;"
+			"playerstatsbymap[*]/numcompletions=1;"
+			"playerstatsbymap[*]/allaccoladescomplete=1;"
+			"playerstatsbymap[*]/accolades[*]/state=3;"
+			"playerstatsbymap[*]/collectibles[*]=1;"
+			"playerstatsbymap[*]/allcollectiblescollected=1;"
+			"trainingsimstats/ranksachieved[*]=1;"
+			"bunkcollectibles/collectibles[*]/set=1;"
+			"playercpdecorations[*]=1;"
+			"currentplayercpdecorations[*]=1;"
+			"completedchallengeseen[*]=1;"
+			"allmapsunlocked=1";
 	}
 
 	// Proves the API shape before 256 writes go through it. Writes the live
@@ -347,7 +459,7 @@ namespace
 					"waiting for the %s stats tree - play or open that mode once so the game loads it",
 					stats_ddl::TreeName(want));
 			}
-			setReport(message);
+			setReport(message, Report::Status);
 			return Attempt::Retry;
 		}
 
@@ -373,7 +485,7 @@ namespace
 				snprintf(message, sizeof(message),
 					"the stats tree (%s, mode %d) has no %s member - nothing written",
 					slot.rootSource, mode, stats_paths::itemStats);
-				setReport(message);
+				setReport(message, Report::Status);
 				return Attempt::Retry;
 			}
 			// The campaign tree has no item array: those categories do not apply to
@@ -442,10 +554,37 @@ namespace
 			}
 		}
 
+		// Before the user's own list, so a refused entry named in the report is
+		// always one of theirs rather than one of these.
+		const CustomOutcome camos = chosen.camos
+			? applyCustom(target, root, camoSpec(tree), tree) : CustomOutcome{};
+		const CustomOutcome missions = chosen.missions
+			? applyCustom(target, root, missionSpec(tree), tree) : CustomOutcome{};
+
 		const CustomOutcome custom = chosen.custom.empty()
 			? CustomOutcome{} : applyCustom(target, root, chosen.custom, tree);
 
-		char message[512]{};
+		char message[768]{};
+		// Only mentioned when asked for, so the common line stays readable.
+		char categoryNote[80]{};
+		if (chosen.camos || chosen.missions)
+		{
+			snprintf(categoryNote, sizeof(categoryNote), ", %d camo, %d mission",
+				camos.writes, missions.writes);
+		}
+
+		// Asking for missions outside the campaign tree is the one way to select
+		// a category that cannot apply, so it says so rather than reporting a
+		// silent zero.
+		char treeNote[176]{};
+		if (chosen.missions && tree != stats_ddl::Tree::Cp)
+		{
+			snprintf(treeNote, sizeof(treeNote),
+				". Campaign missions were not written: this is the %s tree, so set "
+				"statsmode=cp and open the campaign once",
+				stats_ddl::TreeName(tree));
+		}
+
 		char emptyNote[160]{};
 		if (custom.emptyEntries > 0)
 		{
@@ -454,15 +593,16 @@ namespace
 				custom.firstEmptyEntry.c_str());
 		}
 		snprintf(message, sizeof(message),
-			"%s mode %d (%s tree): %d purchased, %d at level %d, %d pro flags, %d unlock bytes, "
-			"%d custom writes%s%s%s%s",
+			"%s mode %d (%s tree): %d purchased, %d at level %d, %d pro flags, %d unlock bytes%s, "
+			"%d custom writes%s%s%s%s%s",
 			slot.rootSource, mode, stats_ddl::TreeName(tree), items, levels, chosen.weaponLevel,
-			pros, bits, custom.writes,
+			pros, bits, categoryNote, custom.writes,
 			target.stable ? " (both contexts)" : "",
 			custom.firstBadEntry.empty() ? "" : ". Rejected: ",
 			custom.firstBadEntry.c_str(),
-			emptyNote);
-		const bool wrote = items > 0 || levels > 0 || pros > 0 || bits > 0 || custom.writes > 0;
+			emptyNote, treeNote);
+		const bool wrote = items > 0 || levels > 0 || pros > 0 || bits > 0 ||
+			camos.writes > 0 || missions.writes > 0 || custom.writes > 0;
 
 		// Make it stick: without this the tree is only changed in memory and
 		// the next sync from Demonware puts the old values back.
@@ -497,6 +637,9 @@ namespace stats_unlock
 		// earlier one must not make it give up early.
 		g_attempts.store(0, std::memory_order_release);
 		g_nextAttemptTick.store(0, std::memory_order_release);
+		// Every request gets at least one log line, even one that only
+		// repeats the last status, so the settings window always hears back.
+		g_freshRequest.store(true, std::memory_order_release);
 		g_pending.store(true, std::memory_order_release);
 	}
 

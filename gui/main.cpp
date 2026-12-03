@@ -55,7 +55,7 @@ namespace
 
 	// Layout is in logical pixels at 96 DPI; scale() converts to the monitor.
 	constexpr int kWindowWidth = 600;
-	constexpr int kWindowHeight = 620;
+	constexpr int kWindowHeight = 672;
 
 	// One left margin and one right edge for every row of content, so the
 	// three tabs line up with each other and with the header and footer.
@@ -94,16 +94,64 @@ namespace
 	// number without saying so.
 	constexpr unsigned long long kStatValueMax = 4294967295ull;
 	// The game's own progression caps, shown in the hint and enforced on Apply.
-	// Levels 1..55 live in `rank`. Past that is Prestige Master (prestige 11),
-	// whose levels 56..1000 live in `paragon_rank` as 0..944.
-	constexpr unsigned long long kMaxRank = 55;
+	// Prestige 11 is Prestige Master. Per-mode level limits are in LevelTable.
 	constexpr unsigned long long kMaxPrestige = 11;
-	constexpr unsigned long long kMaxLevel = 1000;
-	constexpr unsigned long long kMaxParagonRank = kMaxLevel - kMaxRank - 1;
+	// Highest raw `rank` / `paragon_rank` in any mode (multiplayer 0..54,
+	// zombies 0..964), for the stats list's bounds; Set level uses LevelTable.
+	constexpr unsigned long long kMaxRankIndex = 54;
+	constexpr unsigned long long kMaxParagonRankIndex = 964;
+
+	// The game's rank tables, read out of the September 2026 build's loaded
+	// gamedata/tables/<mode>/<mode>_ranktable.csv and _paragonranktable.csv.
+	//
+	// What the stats mean, which is not what their names suggest:
+	//   rank            0-based row of the rank table (level 1 is rank 0)
+	//   rankxp          TOTAL XP, and the game recomputes rank from it
+	//   paragon_rank    0-based Prestige Master row (its first level is
+	//                   rankCount + 1: 36 in zombies, 56 in multiplayer)
+	//   paragon_rankxp  TOTAL Prestige Master XP; paragon_rank follows it
+	// So a level only sticks when its XP is written with it: writing
+	// paragon_rank 943 with paragon_rankxp 0 comes back as the first Prestige
+	// Master level.
+	struct LevelTable
+	{
+		const unsigned* rankMinXp;    // XP at the start of each regular level
+		int rankCount;                // regular levels 1..rankCount
+		unsigned rankCapXp;           // XP at the top of the last regular level
+		unsigned paragonStepXp;       // XP per Prestige Master level; 0 = none
+		int paragonCount;             // Prestige Master rows 0..paragonCount-1
+
+		constexpr int maxLevel() const { return rankCount + paragonCount; }
+	};
+
+	constexpr unsigned kZmRankMinXp[] = {
+		0, 3300, 13743, 29260, 48709, 71372, 96752, 124486, 154295, 185962,
+		219308, 254189, 290480, 328077, 366890, 406841, 447861, 489888, 532868, 576752,
+		621496, 667060, 713407, 760505, 808322, 856831, 906004, 955819, 1006252, 1057283,
+		1108892, 1161060, 1213771, 1267008, 1320756,
+	};
+	constexpr unsigned kMpRankMinXp[] = {
+		0, 4000, 8600, 13800, 19600, 26000, 33000, 40600, 48800, 57600,
+		67200, 77600, 88800, 100800, 113600, 127200, 141600, 156800, 172800, 189600,
+		207200, 225600, 244800, 264800, 285600, 307200, 329600, 352800, 376800, 401600,
+		427200, 454000, 482000, 511200, 541600, 573200, 606000, 640000, 675200, 711600,
+		749200, 788000, 828000, 869200, 911600, 955200, 1000000, 1046000, 1093200, 1141600,
+		1191200, 1242000, 1294000, 1347200, 1401600,
+	};
+	constexpr unsigned kCpRankMinXp[] = {
+		0, 6000, 14858, 26235, 39416, 54972, 72463, 92442, 114957, 140050,
+		167260, 197123, 229673, 264440, 301455, 341244, 383834, 429249, 477514, 528651,
+	};
+
+	constexpr LevelTable kZmLevels{ kZmRankMinXp, 35, 1375000, 54244, 965 };   // 1..1000
+	constexpr LevelTable kMpLevels{ kMpRankMinXp, 55, 1457200, 55600, 945 };   // 1..1000
+	constexpr LevelTable kCpLevels{ kCpRankMinXp, 20, 581651, 0, 0 };          // 1..20
+	static_assert(std::size(kZmRankMinXp) == 35 && kZmLevels.maxLevel() == 1000);
+	static_assert(std::size(kMpRankMinXp) == 55 && kMpLevels.maxLevel() == 1000);
+	static_assert(std::size(kCpRankMinXp) == 20 && kCpLevels.maxLevel() == 20);
 
 	// What the patch assumes when t7patch.conf does not say.
 	constexpr const char* kDefaultPlayerName = "Unknown Soldier";
-	constexpr int kDefaultHotkey = 0x79;   // F10
 
 	constexpr UINT WM_INJECT_DONE = WM_APP + 1;
 	constexpr UINT WM_UPDATE_DONE = WM_APP + 2;
@@ -142,15 +190,16 @@ namespace
 		const char* const* names;    // playerstatslist names in index order
 		int nameCount;
 		RankStats rank;
+		const LevelTable* levels;
 	};
 
 	constexpr StatsTreeInfo kStatsTrees[] = {
 		{ L"Zombies", "zm", kZmStatNames, static_cast<int>(std::size(kZmStatNames)),
-			RankStats{ 23, 18, 2, -1, 226, 227 } },
+			RankStats{ 23, 18, 2, -1, 226, 227 }, &kZmLevels },
 		{ L"Multiplayer", "mp", kMpStatNames, static_cast<int>(std::size(kMpStatNames)),
-			RankStats{ 641, 637, 642, 129, 611, 612 } },
+			RankStats{ 641, 637, 642, 129, 611, 612 }, &kMpLevels },
 		{ L"Campaign", "cp", kCpStatNames, static_cast<int>(std::size(kCpStatNames)),
-			RankStats{ 303, 300, 304, 89, -1, -1 } },
+			RankStats{ 303, 300, 304, 89, -1, -1 }, &kCpLevels },
 	};
 
 	constexpr int kStatsTreeCount = static_cast<int>(std::size(kStatsTrees));
@@ -188,13 +237,14 @@ namespace
 		IdWriteItems,
 		IdWriteLevels,
 		IdWritePro,
+		IdWriteCamos,
 		IdWriteBits,
 		IdWriteMusic,
 		IdWriteCards,
+		IdWriteMissions,
 		IdWriteHistory,
 		IdWriteProfile,
 		IdUpdate,
-		IdHotkey,
 		IdSave,
 		IdClose,
 		IdTree,        // which stats tree the names belong to
@@ -233,35 +283,6 @@ namespace
 		std::wstring label;
 		bool primary = false;
 	};
-
-	struct Hotkey
-	{
-		const wchar_t* name;
-		int virtualKey;
-	};
-
-	constexpr Hotkey kHotkeys[] = {
-		{ L"None", 0 },
-		{ L"F1", 0x70 }, { L"F2", 0x71 }, { L"F3", 0x72 }, { L"F4", 0x73 },
-		{ L"F5", 0x74 }, { L"F6", 0x75 }, { L"F7", 0x76 }, { L"F8", 0x77 },
-		{ L"F9", 0x78 }, { L"F10", 0x79 }, { L"F11", 0x7A }, { L"F12", 0x7B },
-		{ L"Insert", 0x2D }, { L"Delete", 0x2E }, { L"Home", 0x24 },
-		{ L"End", 0x23 }, { L"Page Up", 0x21 }, { L"Page Down", 0x22 },
-	};
-
-	std::wstring hotkeyName(int virtualKey)
-	{
-		for (const Hotkey& hotkey : kHotkeys)
-		{
-			if (hotkey.virtualKey == virtualKey)
-			{
-				return hotkey.name;
-			}
-		}
-		wchar_t buffer[32]{};
-		wsprintfW(buffer, L"0x%02x", virtualKey & 0xFF);
-		return buffer;
-	}
 
 	// One line in the activity box.
 	enum class Result
@@ -348,7 +369,7 @@ namespace
 
 		// Unlocks
 		RECT heroHint{}, unlockRule{}, writeLabel{}, writeHint{};
-		RECT writeRows[7]{};
+		RECT writeRows[9]{};
 		RECT vialsRule{}, vialsLabel{}, vialsField{}, vialsHint{};
 
 		// Stats editor
@@ -358,7 +379,7 @@ namespace
 		RECT rankRule{}, levelLabel{}, levelField{}, prestigeLabel{}, prestigeField{};
 
 		// Shared footer
-		RECT footerRule{}, hotkeyLabel{}, unsaved{};
+		RECT footerRule{}, unsaved{};
 		RECT activityLabel{}, activityBox{}, activityLines[kActivityLines]{};
 	};
 
@@ -392,12 +413,10 @@ namespace
 		cfg::Config config;
 		std::uint64_t lastModified = 0;
 
-		bool unlockAll = false;
 		bool friendsOnly = true;
 		bool autoInstallMods = false;
 		bool autoInject = false;
 		bool autoUpdate = false;
-		int hotkey = kDefaultHotkey;
 
 		// What a stats write should touch.
 		bool writeItems = true;
@@ -405,6 +424,10 @@ namespace
 		bool writePro = true;
 		bool writeBits = true;
 		bool writeMusic = true;
+		// Both off by default: they reach much further into the tree than the
+		// categories above, and neither is part of what Unlock All used to mean.
+		bool writeCamos = false;
+		bool writeMissions = false;
 		// Calling cards, driven through unlock_custom (see kCardEntries).
 		bool writeCards = false;
 		// Faked career counters, also through unlock_custom.
@@ -676,10 +699,10 @@ namespace
 	};
 
 	constexpr CommonStat kCommonStats[] = {
-		{ "rank",              L"Level",                 L"",           1, kMaxRank },
+		{ "rank",              L"Rank",                  L"level minus 1; follows rankxp, so use Set level", 0, kMaxRankIndex },
 		{ "plevel",            L"Prestige",              L"11 is Prestige Master", 0, kMaxPrestige },
-		{ "rankxp",            L"XP toward next level",  L"",           0, kStatValueMax },
-		{ "paragon_rank",      L"Prestige Master level", L"0 is level 56", 0, kMaxParagonRank },
+		{ "rankxp",            L"Total XP",              L"sets the level", 0, kStatValueMax },
+		{ "paragon_rank",      L"Prestige Master rank",  L"0 is the first PM level; follows paragon_rankxp, so use Set level", 0, kMaxParagonRankIndex },
 		{ "kills",             L"Kills",                 L"",           0, kStatValueMax },
 		{ "deaths",            L"Deaths",                L"",           0, kStatValueMax },
 		{ "headshots",         L"Headshots",             L"",           0, kStatValueMax },
@@ -907,17 +930,17 @@ namespace
 		box.unlockRule = makeRect(kMargin, 181, kRight, 182);
 		box.writeLabel = makeRect(kMargin, 187, 400, 205);
 		box.writeHint = makeRect(kMargin, 205, kRight, 223);
-		const int writeTops[7] = { 229, 255, 281, 307, 333, 359, 385 };
-		for (int i = 0; i < 7; ++i)
+		const int writeTops[9] = { 229, 255, 281, 307, 333, 359, 385, 411, 437 };
+		for (int i = 0; i < 9; ++i)
 		{
 			box.writeRows[i] = makeRect(kMargin, writeTops[i], 496, writeTops[i] + 20);
 		}
 
 		// One number on its own row, left of the profile write button.
-		box.vialsRule = makeRect(kMargin, 408, kRight, 409);
-		box.vialsLabel = makeRect(kMargin, 412, 152, 430);
-		box.vialsHint = makeRect(kMargin, 430, 152, 446);
-		box.vialsField = makeRect(156, 414, 236, 446);
+		box.vialsRule = makeRect(kMargin, 460, kRight, 461);
+		box.vialsLabel = makeRect(kMargin, 464, 152, 482);
+		box.vialsHint = makeRect(kMargin, 482, 152, 498);
+		box.vialsField = makeRect(156, 466, 236, 498);
 
 		// Stats editor: search, the pair of name tables, the list, one value.
 		box.statsIntro = makeRect(kMargin, 90, kRight, 108);
@@ -959,17 +982,16 @@ namespace
 		box.mapValueField = makeRect(374, 314, kRight, 346);
 		box.mapHint = makeRect(312, 396, kRight, 440);
 
-		// Footer: the in-game key, the save pair, one line of status.
-		box.footerRule = makeRect(0, 452, kWindowWidth, 453);
-		box.hotkeyLabel = makeRect(kMargin, 462, 150, 486);
-		box.unsaved = makeRect(250, 462, 392, 486);
+		// Footer: the save pair and one line of status.
+		box.footerRule = makeRect(0, 504, kWindowWidth, 505);
+		box.unsaved = makeRect(kMargin, 514, 392, 538);
 
 		// The activity box: same on every tab.
-		box.activityLabel = makeRect(kMargin, 494, kRight, 510);
-		box.activityBox = makeRect(kMargin, 514, kRight, 606);
+		box.activityLabel = makeRect(kMargin, 546, kRight, 562);
+		box.activityBox = makeRect(kMargin, 566, kRight, 658);
 		for (int i = 0; i < kActivityLines; ++i)
 		{
-			const int top = 522 + i * 15;
+			const int top = 574 + i * 15;
 			box.activityLines[i] = makeRect(kMargin, top, kRight, top + 15);
 		}
 
@@ -994,17 +1016,18 @@ namespace
 		{
 			ui.widgets.push_back({ IdUnlock, WidgetKind::Hero,
 				makeRect(kMargin, 92, kRight, 150) });
-			const WidgetId rows[7] = { IdWriteItems, IdWriteLevels, IdWritePro,
-				IdWriteBits, IdWriteMusic, IdWriteCards, IdWriteHistory };
-			for (int i = 0; i < 7; ++i)
+			const WidgetId rows[9] = { IdWriteItems, IdWriteLevels, IdWritePro,
+				IdWriteCamos, IdWriteBits, IdWriteMusic, IdWriteCards,
+				IdWriteMissions, IdWriteHistory };
+			for (int i = 0; i < 9; ++i)
 			{
 				ui.widgets.push_back({ rows[i], WidgetKind::Switch,
 					makeRect(528, writeTops[i] - 1, kRight, writeTops[i] + 21) });
 			}
 			ui.widgets.push_back({ IdVialsApply, WidgetKind::Button,
-				makeRect(244, 414, 340, 446), L"Apply" });
+				makeRect(244, 466, 340, 498), L"Apply" });
 			ui.widgets.push_back({ IdWriteProfile, WidgetKind::Button,
-				makeRect(392, 414, kRight, 446), L"Save to my profile" });
+				makeRect(392, 466, kRight, 498), L"Save to my profile" });
 		}
 		else if (ui.tab == Tab::Stats)
 		{
@@ -1040,10 +1063,9 @@ namespace
 			ui.widgets.push_back({ IdUpdate, WidgetKind::TabStop, box.version });
 		}
 
-		ui.widgets.push_back({ IdHotkey, WidgetKind::Chip, makeRect(158, 460, 240, 488) });
-		ui.widgets.push_back({ IdSave, WidgetKind::Button, makeRect(398, 458, 482, 490),
+		ui.widgets.push_back({ IdSave, WidgetKind::Button, makeRect(398, 510, 482, 542),
 			L"Save", true });
-		ui.widgets.push_back({ IdClose, WidgetKind::Button, makeRect(490, 458, kRight, 490),
+		ui.widgets.push_back({ IdClose, WidgetKind::Button, makeRect(490, 510, kRight, 542),
 			L"Close" });
 
 		const bool setup = ui.tab == Tab::Setup;
@@ -1092,9 +1114,11 @@ namespace
 		case IdWriteItems:	return &ui.writeItems;
 		case IdWriteLevels:	return &ui.writeLevels;
 		case IdWritePro:	return &ui.writePro;
+		case IdWriteCamos:	return &ui.writeCamos;
 		case IdWriteBits:	return &ui.writeBits;
 		case IdWriteMusic:	return &ui.writeMusic;
 		case IdWriteCards:	return &ui.writeCards;
+		case IdWriteMissions:	return &ui.writeMissions;
 		case IdWriteHistory:	return &ui.fakeHistory;
 		default:			return nullptr;
 		}
@@ -1432,7 +1456,7 @@ namespace
 			{ StatCareerScore, whole(score * pick(1.0, 1.15)) },
 			{ StatTimeTotal, whole(timeTotal) },
 			{ StatTimeAlive, whole(timeAlive) },
-			{ StatRank, static_cast<long>(kMaxRank) },   // a long career at level 3 reads false
+			{ StatRank, static_cast<long>(kMpLevels.rankCount - 1) },   // a long career at level 3 reads false
 		};
 
 		std::string out;
@@ -1555,8 +1579,10 @@ namespace
 		{ "unlock_items", true, &Ui::writeItems },
 		{ "unlock_levels", true, &Ui::writeLevels },
 		{ "unlock_pro", true, &Ui::writePro },
+		{ "unlock_camos", false, &Ui::writeCamos },
 		{ "unlock_bits", true, &Ui::writeBits },
 		{ "unlock_music", true, &Ui::writeMusic },
+		{ "unlock_missions", false, &Ui::writeMissions },
 	};
 
 	std::string configName()
@@ -1566,7 +1592,6 @@ namespace
 
 	void adoptConfig()
 	{
-		ui.unlockAll = ui.config.flag("unlockall", false);
 		for (const FlagSwitch& flag : kOptionFlags)
 		{
 			ui.*flag.value = ui.config.flag(flag.key, flag.fallback);
@@ -1575,7 +1600,6 @@ namespace
 		{
 			ui.*flag.value = ui.config.flag(flag.key, flag.fallback);
 		}
-		ui.hotkey = ui.config.vkey("unlockallkey", kDefaultHotkey);
 		const std::string custom = ui.config.get("unlock_custom");
 		ui.writeCards = customHasCards(custom);
 		ui.fakeHistory = customHasHistory(custom);
@@ -1615,39 +1639,6 @@ namespace
 		return true;
 	}
 
-	// The hero. Writes only its own keys, so it never commits a half-typed
-	// field - that part of the old behaviour is unchanged.
-	//
-	// Switching it on now also asks the patch to write every category into
-	// the profile (maxed weapons, camos, pro versions, unlock bits, music,
-	// calling cards), so the unlocks survive without the patch. The other
-	// half of Unlock All cannot: LiveInventory/LiveEntitlements and the map
-	// licence check are answered live by hooks in src/Hooks.cpp, so DLC,
-	// maps, extra class slots and gobblegum counts only hold while the patch
-	// is running. Nothing is written when switching off - the profile write
-	// has already happened by then and is not reversible.
-	bool writeUnlockToggle()
-	{
-		cfg::Config fresh;
-		if (!fresh.load(ui.config.path()))
-		{
-			return false;
-		}
-		fresh.setFlag("unlockall", ui.unlockAll);
-		if (ui.unlockAll)
-		{
-			for (const FlagSwitch& flag : kCategoryFlags)
-			{
-				ui.*flag.value = true;
-			}
-			ui.writeCards = true;
-			ui.fakeHistory = true;
-			putSelection(fresh);
-			fresh.setFlag("unlockprofile", true);
-		}
-		return saveAndAdopt(fresh);
-	}
-
 	bool writeEverything()
 	{
 		cfg::Config fresh;
@@ -1666,8 +1657,11 @@ namespace
 		{
 			fresh.setFlag(flag.key, ui.*flag.value);
 		}
-		fresh.setFlag("unlockall", ui.unlockAll);
-		fresh.setVkey("unlockallkey", ui.hotkey);
+		// Left behind by builds that spoofed ownership; the patch ignores them.
+		fresh.erase("unlockall");
+		fresh.erase("unlockallkey");
+		fresh.erase("gumcount");
+		fresh.erase("itemcount");
 		putSelection(fresh);
 		return saveAndAdopt(fresh);
 	}
@@ -1705,7 +1699,7 @@ namespace
 		{
 			return true;
 		}
-		return ui.hotkey != ui.config.vkey("unlockallkey", kDefaultHotkey);
+		return false;
 	}
 
 	void reloadFromDisk()
@@ -2021,9 +2015,12 @@ namespace
 			{ ui.writeItems,  L"Weapons, gear and camos — every item marked bought" },
 			{ ui.writeLevels, L"Weapon levels and XP — every weapon at max level" },
 			{ ui.writePro,    L"Pro versions of weapons and perks" },
+			{ ui.writeCamos,  L"Camo challenges — gold, diamond and dark matter" },
 			{ ui.writeBits,   L"Everything else marked as unlocked" },
 			{ ui.writeMusic,  L"Music tracks" },
 			{ ui.writeCards,  L"Calling cards — 1024 icons and 800 backgrounds" },
+			{ ui.writeMissions, L"Campaign missions — every difficulty, accolades, "
+			                    L"collectibles (campaign tree only)" },
 			{ ui.fakeHistory, L"Random career stats — 23 counters" },
 		};
 
@@ -2039,28 +2036,38 @@ namespace
 		return chosen;
 	}
 
+	// Unlock All: turns every group on and asks the patch to write them all
+	// into the profile, the same write "Save to my profile" makes. Everything
+	// it touches is profile stats, so it stays without the patch. DLC, maps,
+	// gobblegums and Divinium are owned on the server and are not touched.
 	void onUnlockClicked()
 	{
 		const Stopwatch watch;
-		ui.unlockAll = !ui.unlockAll;
-		if (!writeUnlockToggle())
+		if (!requirePatch(L"Unlock All"))
 		{
-			ui.unlockAll = !ui.unlockAll;
-			noteFail(L"Unlock All failed — could not write " + ui.config.path(), watch);
 			return;
 		}
-		if (!ui.unlockAll)
+		for (const FlagSwitch& flag : kCategoryFlags)
 		{
-			noteOk(L"Unlock All off. What was already written to your profile stays.",
-				watch);
-			return;
+			ui.*flag.value = true;
 		}
+		ui.writeCards = true;
+		ui.fakeHistory = true;
 
-		expectPatchWrite();
+		cfg::Config fresh;
+		if (!loadForEdit(fresh, watch))
+		{
+			return;
+		}
+		putSelection(fresh);
+		fresh.setFlag("unlockprofile", true);
+		if (!commitProfileWrite(fresh, watch))
+		{
+			return;
+		}
 		const int chosen = noteSelection();
-		noteInfo(L"    DLC, maps, class slots and gobblegums — while the patch runs");
-		noteOk(L"Unlock All on — " + groupCount(chosen) +
-			L" into your profile, plus live ownership.", watch);
+		noteOk(L"Unlock All — writing " + groupCount(chosen) +
+			L" into your profile — lands at the next menu refresh.", watch);
 	}
 
 	void onSaveClicked()
@@ -2170,14 +2177,18 @@ namespace
 			return;
 		}
 
-		const RankStats& where = treeInfo(ui.statsTree).rank;
-		const bool hasParagon = where.paragonRank >= 0;
+		const StatsTreeInfo& tree = treeInfo(ui.statsTree);
+		const RankStats& where = tree.rank;
+		const LevelTable& levels = *tree.levels;
+		const bool hasParagon = where.paragonRank >= 0 && levels.paragonCount > 0;
+		const unsigned long long regularLevels = static_cast<unsigned long long>(levels.rankCount);
 
 		// Read and bound both boxes before writing either, so a bad prestige
 		// cannot leave a level half-applied.
 		unsigned long long level = 0;
 		unsigned long long prestige = 0;
-		const Bounds levelBounds{ 1, hasParagon ? kMaxLevel : kMaxRank };
+		const Bounds levelBounds{ 1, static_cast<unsigned long long>(
+			hasParagon ? levels.maxLevel() : levels.rankCount) };
 		if (!levelText.empty() &&
 			!readValue(ui.levelField, L"Level", levelBounds, level))
 		{
@@ -2190,14 +2201,16 @@ namespace
 			return;
 		}
 
-		// Levels past 55 only exist at Prestige Master, so they take it with
-		// them unless a different prestige was asked for, which cannot work.
-		const bool paragonLevel = level > kMaxRank;
+		// Levels past the last regular one (35 in zombies, 55 in multiplayer)
+		// only exist at Prestige Master, so they take it with them unless a
+		// different prestige was asked for, which cannot work.
+		const bool paragonLevel = level > regularLevels;
 		if (paragonLevel)
 		{
 			if (!prestigeText.empty() && prestige != kMaxPrestige)
 			{
-				noteFail(L"Set level — levels above 55 need prestige 11 (Prestige Master).");
+				noteFail(L"Set level — levels above " + std::to_wstring(regularLevels) +
+					L" need prestige 11 (Prestige Master).");
 				return;
 			}
 			prestige = kMaxPrestige;
@@ -2209,12 +2222,17 @@ namespace
 
 		if (!levelText.empty())
 		{
-			custom = withStat(custom, where.rank, std::min(level, kMaxRank));
-			custom = withStat(custom, where.rankXp, 0);   // start of that level
+			// The game recomputes both ranks from their total XP, so each
+			// rank goes in with the XP at the start of that level.
+			const unsigned long long rankIndex = std::min(level, regularLevels) - 1;
+			custom = withStat(custom, where.rank, rankIndex);
+			custom = withStat(custom, where.rankXp, paragonLevel
+				? levels.rankCapXp : levels.rankMinXp[rankIndex]);
 			if (hasParagon)
 			{
-				custom = withStat(custom, where.paragonRank, paragonLevel ? level - kMaxRank - 1 : 0);
-				custom = withStat(custom, where.paragonRankXp, 0);
+				const unsigned long long paragonIndex = paragonLevel ? level - regularLevels - 1 : 0;
+				custom = withStat(custom, where.paragonRank, paragonIndex);
+				custom = withStat(custom, where.paragonRankXp, paragonIndex * levels.paragonStepXp);
 			}
 			said = L"level " + std::to_wstring(level);
 		}
@@ -2309,37 +2327,6 @@ namespace
 			L"factory in game.", watch);
 	}
 
-	void onHotkeyClicked(const RECT& bounds)
-	{
-		HMENU menu = CreatePopupMenu();
-		if (!menu)
-		{
-			return;
-		}
-		for (std::size_t i = 0; i < std::size(kHotkeys); ++i)
-		{
-			const UINT flags = MF_STRING |
-				(kHotkeys[i].virtualKey == ui.hotkey ? MF_CHECKED : MF_UNCHECKED);
-			AppendMenuW(menu, flags, i + 1, kHotkeys[i].name);
-		}
-
-		POINT at{ bounds.left, bounds.bottom + scale(2) };
-		ClientToScreen(ui.window, &at);
-		const int choice = static_cast<int>(TrackPopupMenu(menu,
-			TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-			at.x, at.y, 0, ui.window, nullptr));
-		DestroyMenu(menu);
-
-		if (choice > 0 && choice <= static_cast<int>(std::size(kHotkeys)))
-		{
-			ui.hotkey = kHotkeys[choice - 1].virtualKey;
-			noteInfo(ui.hotkey == 0
-				? L"Unlock All key cleared — press Save to apply."
-				: L"Unlock All key set to " + hotkeyName(ui.hotkey) +
-					L" — press Save to apply.");
-		}
-	}
-
 	void showTab(Tab tab)
 	{
 		ui.tab = tab;
@@ -2406,9 +2393,11 @@ namespace
 		case IdWriteItems:
 		case IdWriteLevels:
 		case IdWritePro:
+		case IdWriteCamos:
 		case IdWriteBits:
 		case IdWriteMusic:
 		case IdWriteCards:
+		case IdWriteMissions:
 		case IdWriteHistory:
 			if (bool* value = switchValue(widget.id))
 			{
@@ -2424,9 +2413,6 @@ namespace
 			break;
 		case IdUpdate:
 			openReleasePage();
-			break;
-		case IdHotkey:
-			onHotkeyClicked(widget.bounds);
 			break;
 		case IdSave:
 			onSaveClicked();
@@ -2566,7 +2552,7 @@ namespace
 		return *tabs[static_cast<int>(tab)];
 	}
 
-	// The ON/OFF pill at the right of the Unlock All hero.
+	// The action pill at the right of the Unlock All hero.
 	RECT heroPill(const RECT& hero)
 	{
 		return RECT{ hero.right - scale(96), hero.top + scale(18),
@@ -2674,22 +2660,14 @@ namespace
 			case WidgetKind::Hero:
 			{
 				const float radius = static_cast<float>(scale(10));
-				if (ui.unlockAll)
-				{
-					theme::fillRounded(graphics, bounds, radius,
-						(hot ? theme::accentHover : theme::accent).color(down ? 225 : 255));
-				}
-				else
-				{
-					theme::fillRounded(graphics, bounds, radius,
-						theme::field.color(down ? 255 : 235));
-					theme::strokeRounded(graphics, bounds, radius,
-						(hot ? theme::accent : theme::line).color(), 1.5f);
-				}
+				theme::fillRounded(graphics, bounds, radius,
+					theme::field.color(down ? 255 : 235));
+				theme::strokeRounded(graphics, bounds, radius,
+					(hot ? theme::accent : theme::line).color(), 1.5f);
 
 				const Gdiplus::RectF pill = theme::toRectF(heroPill(widget.bounds));
 				theme::fillRounded(graphics, pill, pill.Height / 2.0f,
-					ui.unlockAll ? theme::accentDark.color(58) : theme::idle.color(110));
+					(hot ? theme::accentHover : theme::accent).color(down ? 225 : 255));
 				break;
 			}
 			case WidgetKind::Chip:
@@ -2720,22 +2698,6 @@ namespace
 
 				theme::strokeRounded(graphics, bounds, radius,
 					(hot ? theme::accent : theme::line).color());
-
-				if (widget.id == IdHotkey)
-				{
-					// A small caret, so the chip reads as a menu.
-					const float x = static_cast<float>(widget.bounds.right - scale(15));
-					const float y = static_cast<float>(
-						(widget.bounds.top + widget.bounds.bottom) / 2 - scale(1));
-					const float arm = static_cast<float>(scale(4));
-					Gdiplus::PointF caret[3] = {
-						Gdiplus::PointF(x - arm, y),
-						Gdiplus::PointF(x + arm, y),
-						Gdiplus::PointF(x, y + arm),
-					};
-					Gdiplus::SolidBrush brush((hot ? theme::text : theme::textMuted).color());
-					graphics.FillPolygon(&brush, caret, 3);
-				}
 				break;
 			}
 			case WidgetKind::Button:
@@ -2875,7 +2837,7 @@ namespace
 			if (const Widget* hero = findWidget(IdUnlock))
 			{
 				const RECT& heroBounds = hero->bounds;
-				const theme::Rgb ink = ui.unlockAll ? theme::accentDark : theme::text;
+				const theme::Rgb ink = theme::text;
 
 				RECT title = heroBounds;
 				title.left += scale(20);
@@ -2892,39 +2854,33 @@ namespace
 				subtitle.bottom = subtitle.top + scale(17);
 				drawText(dc,
 					L"Maxes every weapon, camo and item, and writes it into your profile",
-					ui.fontSub, ui.unlockAll ? theme::accentDark : theme::textMuted, subtitle);
+					ui.fontSub, theme::textMuted, subtitle);
 
-				drawText(dc, ui.unlockAll ? L"ON" : L"OFF", ui.fontMicro,
-					ui.unlockAll ? theme::accentDark : theme::textMuted, heroPill(heroBounds),
+				drawText(dc, L"WRITE", ui.fontMicro, theme::accentDark, heroPill(heroBounds),
 					DT_CENTER | DT_VCENTER | DT_SINGLELINE, 1);
 			}
 
-			// The setting itself sticks: it lives in t7patch.conf and the patch
-			// re-applies it every launch. What it does not do is change the
-			// profile - it only tells the running game you own everything.
-			std::wstring heroHint =
-				L"DLC and map access only works while the patch is running.";
-			if (ui.hotkey != 0)
-			{
-				heroHint += L" " + hotkeyName(ui.hotkey) + L" toggles it in game.";
-			}
-			drawText(dc, heroHint, ui.fontSub, theme::textFaint, ui.box.heroHint);
+			drawText(dc, L"Needs the game running with the patch. DLC, maps and gobblegums "
+				L"are owned on the server, so this cannot add them.",
+				ui.fontSub, theme::textFaint, ui.box.heroHint);
 
 			drawText(dc, L"Or write just part of it", ui.fontLabel, theme::text,
 				ui.box.writeLabel);
 			drawText(dc, L"Unlock All does everything below. Pick only what you want "
 				L"instead, then save.", ui.fontSub, theme::textMuted, ui.box.writeHint);
 
-			const wchar_t* rowLabels[7] = {
+			const wchar_t* rowLabels[9] = {
 				L"Weapons, gear and camos",
 				L"Weapon levels and XP",
 				L"Pro versions of weapons and perks",
+				L"Camo challenges (gold, diamond, dark matter)",
 				L"Everything else marked as unlocked",
 				L"Music tracks",
 				L"Calling cards and backgrounds",
+				L"Campaign missions, accolades and collectibles",
 				L"Random career stats (kills, wins, time played)",
 			};
-			for (int i = 0; i < 7; ++i)
+			for (int i = 0; i < 9; ++i)
 			{
 				drawText(dc, rowLabels[i], ui.fontBody, theme::text, ui.box.writeRows[i]);
 			}
@@ -3068,10 +3024,6 @@ namespace
 					}
 					break;
 				}
-				RECT label = widget.bounds;
-				label.left += scale(12);
-				label.right -= scale(22);
-				drawText(dc, hotkeyName(ui.hotkey), ui.fontBody, theme::text, label);
 				break;
 			}
 			case WidgetKind::Button:
@@ -3101,7 +3053,6 @@ namespace
 			}
 		}
 
-		drawText(dc, L"Unlock All key", ui.fontSub, theme::textMuted, ui.box.hotkeyLabel);
 		if (ui.unsavedCache)
 		{
 			drawText(dc, L"Unsaved changes", ui.fontSub, theme::accent, ui.box.unsaved,
@@ -3385,7 +3336,7 @@ namespace
 					{
 						ui.unsavedCache = now;
 						// The marker and the Save button both read it.
-						const RECT footer = makeRect(240, 452, kWindowWidth, 502);
+						const RECT footer = makeRect(240, 504, kWindowWidth, 554);
 						InvalidateRect(window, &footer, FALSE);
 					}
 				}
@@ -3586,8 +3537,10 @@ namespace
 				else if (ui.writeWatch.ms() > 10000)
 				{
 					ui.writeWatchArmed = false;
-					noteFail(L"The patch never reported that write. It only writes once per "
-						L"game session — restart the game to write again.");
+					// The patch logs a line for every request, so silence means
+					// it never saw this one, not that it skipped it.
+					noteFail(L"The patch did not answer within 10 seconds. It reports every "
+						L"write, so it never saw this one — check it is turned on in the game.");
 					repaint = true;
 				}
 			}
@@ -3745,17 +3698,14 @@ namespace
 		flag(L"autoinstallmods", "autoinstallmods", false);
 		flag(L"autoupdate", "autoupdate", false);
 		flag(L"autoinject", "autoinject", false);
-		flag(L"unlockall", "unlockall", false);
 		flag(L"unlockprofile", "unlockprofile", false);
-		const int key = config.vkey("unlockallkey", kDefaultHotkey);
-		wchar_t keyText[16]{};
-		_snwprintf(keyText, 15, L"0x%02x", key);
-		line(L"unlockallkey", std::wstring(keyText) + L" (" + hotkeyName(key) + L")");
 		flag(L"write items", "unlock_items", true);
 		flag(L"write levels", "unlock_levels", true);
 		flag(L"write pro", "unlock_pro", true);
 		flag(L"write bits", "unlock_bits", true);
 		flag(L"write music", "unlock_music", true);
+		flag(L"write camos", "unlock_camos", false);
+		flag(L"write missions", "unlock_missions", false);
 		line(L"patch dll", ui.patchDll);
 		line(L"game pid", std::to_wstring(ui.patch.pid));
 		line(L"patch state", patchStateText());

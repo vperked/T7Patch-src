@@ -176,9 +176,16 @@ namespace stats_check
 	}
 
 	// Splits `name/name[7]/name` into steps. False when a component does not
-	// parse, there is nothing left after the slashes, or more than one component
-	// is a `[*]` (one wildcard per entry: two would multiply into a walk of
-	// every combination).
+	// parse, or there is nothing left after the slashes.
+	//
+	// More than one `[*]` is allowed. Nested arrays are the only way to reach
+	// the things a user actually asks for - a weapon's own camo challenges
+	// (`itemstats[*]/stats[*]/challengevalue`) and a campaign mission's
+	// difficulties (`playerstatsbymap[*]/completeddifficulties[*]`) - and the
+	// walk in applyPath always handled them. What stops a nonsense path from
+	// multiplying into every combination is no longer a refusal here but a
+	// bound on how many leaves the path covers, measured against the schema in
+	// ResolveSteps and enforced again as a write budget in applyPath.
 	inline bool ParsePath(const std::string& pathText, std::vector<PathStep>& out)
 	{
 		out.clear();
@@ -198,15 +205,19 @@ namespace stats_check
 			{
 				return false;
 			}
-			if (step.wildcard && std::any_of(out.begin(), out.end(),
-				[](const PathStep& earlier) { return earlier.wildcard; }))
-			{
-				return false;
-			}
 			out.push_back(std::move(step));
 		}
 		return !out.empty();
 	}
+
+	// The most leaves one `path=value` entry may cover. Every `[*]` multiplies
+	// into this, so it bounds a nested path by what it actually reaches rather
+	// than by how many wildcards it has. The widest paths the patch itself
+	// writes are `itemstats[*]/stats[*]/challengevalue` at 5120 leaves and
+	// `itemstats[*]/challengecompleted[*]` at 2048, so this leaves an order of
+	// magnitude of room above anything real while still refusing a path that
+	// has clearly gone wrong.
+	inline constexpr long long kMaxExpansion = 65536;
 
 	// The leaf `steps` ends at, or nullptr with `why` set. Mirrors the walk the
 	// write itself does: a non-final step has to be a struct, an indexed step
@@ -222,6 +233,9 @@ namespace stats_check
 
 		const DdlStruct* current = &schema.structs[0];
 		const DdlMember* member = nullptr;
+		// Leaves the path covers: one per non-wildcard step, the array's length
+		// per `[*]`.
+		long long leaves = 1;
 
 		for (std::size_t position = 0; position < steps.size(); ++position)
 		{
@@ -253,6 +267,10 @@ namespace stats_check
 					why = "index past the end of the array";
 					return nullptr;
 				}
+				if (step.wildcard)
+				{
+					leaves *= member->count;
+				}
 			}
 
 			if (position + 1 == steps.size())
@@ -283,6 +301,12 @@ namespace stats_check
 			member->type == ddl_type::Pad)
 		{
 			why = "not a number";
+			return nullptr;
+		}
+
+		if (leaves > kMaxExpansion)
+		{
+			why = "covers too many leaves - give one of the [*] an index";
 			return nullptr;
 		}
 		return member;

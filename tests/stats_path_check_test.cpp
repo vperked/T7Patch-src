@@ -37,6 +37,32 @@ namespace
 		return { kZmMembers, kZmStructs, static_cast<int>(std::size(kZmStructs)) };
 	}
 
+	stats_check::SchemaTables cp()
+	{
+		return { kCpMembers, kCpStructs, static_cast<int>(std::size(kCpStructs)) };
+	}
+
+	// A made-up tree, only to bound the expansion. Nothing in the real three
+	// covers more than ~11000 leaves, so the cap cannot be reached with them -
+	// but a path that reaches it is exactly what the cap exists for, and a
+	// synthetic schema is the only way to write that test honestly.
+	//
+	//   root/big[1000]/inner[1000]   -> 1,000,000 leaves
+	constexpr DdlMember kHugeMembers[] = {
+		{ "big", 1, 1000, 8, 32000, 0u },     // root: an array of structs
+		{ "inner", -1, 1000, 2, 32000, 0u },  // big_s: an array of uints
+	};
+
+	constexpr DdlStruct kHugeStructs[] = {
+		{ "root", 0, 1, 32000 },
+		{ "big_s", 1, 1, 32000 },
+	};
+
+	stats_check::SchemaTables huge()
+	{
+		return { kHugeMembers, kHugeStructs, static_cast<int>(std::size(kHugeStructs)) };
+	}
+
 	void fail(const char* what, const std::string& detail)
 	{
 		std::printf("  FAIL  %s: %s\n", what, detail.c_str());
@@ -330,9 +356,53 @@ int main()
 	accepts(mp(), "mp", "unlocks[3]", "255");
 	accepts(mp(), "mp", "unlocks[*]", "255");
 
-	// One wildcard per entry: two would multiply into every combination.
-	rejects(mp(), "mp", "emblemstats/icons[*]/x[*]", "1");
-	rejects(zm(), "zm", "playerstatsbymap[*]/stats[*]/statvalue", "1");
+	// -----------------------------------------------------------------
+	// Nested wildcards.
+	//
+	// These were refused outright until a second `[*]` was allowed. The walk
+	// in applyPath always handled them; the refusal was a guard against a path
+	// multiplying into every combination, and that job now belongs to
+	// kMaxExpansion. Every path here is one the patch or the window writes, so
+	// a refusal would silently break a feature.
+	// -----------------------------------------------------------------
+
+	// Camos: each weapon's own camo challenge counters, 256 x 20 leaves.
+	accepts(mp(), "mp", "itemstats[*]/stats[*]/challengevalue", "65535");
+	accepts(mp(), "mp", "attachments[*]/stats[*]/challengevalue", "65535");
+	accepts(mp(), "mp", "specialiststats[*]/stats[*]/challengevalue", "65535");
+	accepts(mp(), "mp", "playerstatslist[*]/challengevalue", "65535");
+	// The campaign tree's own per-item flag, 256 x 8.
+	accepts(cp(), "cp", "itemstats[*]/challengecompleted[*]", "1");
+
+	// Campaign missions.
+	accepts(cp(), "cp", "playerstatsbymap[*]/hasbeencompleted", "1");
+	accepts(cp(), "cp", "playerstatsbymap[*]/completeddifficulties[*]", "1");
+	accepts(cp(), "cp", "playerstatsbymap[*]/receivedxpfordifficulty[*]", "1");
+	accepts(cp(), "cp", "playerstatsbymap[*]/accolades[*]/state", "3");
+	accepts(cp(), "cp", "playerstatsbymap[*]/allaccoladescomplete", "1");
+	accepts(cp(), "cp", "playerstatsbymap[*]/collectibles[*]", "1");
+	accepts(cp(), "cp", "playerstatsbymap[*]/allcollectiblescollected", "1");
+	accepts(cp(), "cp", "allmapsunlocked", "1");
+	accepts(cp(), "cp", "playercpdecorations[*]", "1");
+	accepts(cp(), "cp", "bunkcollectibles/collectibles[*]/set", "1");
+	accepts(cp(), "cp", "trainingsimstats/ranksachieved[*]", "1");
+
+	// The zombies per-map stats, which the Maps tab writes one index at a
+	// time and which a wildcard now covers in one entry.
+	accepts(zm(), "zm", "playerstatsbymap[*]/stats[*]/statvalue", "1");
+
+	// ranksachieved belongs to trainingsimstats_s, not missionstats_s. Easy to
+	// misread off the schema, and the resolver is what catches it.
+	rejects(cp(), "cp", "playerstatsbymap[*]/ranksachieved[*]", "1");
+
+	// A nested path still has to exist, and still has to end on a number.
+	rejects(mp(), "mp", "emblemstats/icons[*]/nosuchleaf[*]", "1");
+	rejects(cp(), "cp", "playerstatsbymap[*]/accolades[*]", "1");
+
+	// The bound itself: 1,000,000 leaves is refused, one array of it is not.
+	rejects(huge(), "huge", "big[*]/inner[*]", "1");
+	accepts(huge(), "huge", "big[0]/inner[*]", "1");
+	accepts(huge(), "huge", "big[*]/inner[0]", "1");
 
 	// -----------------------------------------------------------------
 	if (g_failures == 0)

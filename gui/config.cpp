@@ -9,6 +9,7 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cwctype>
@@ -30,15 +31,6 @@ namespace cfg
 			return text.substr(first, last - first + 1);
 		}
 
-		bool isDigitInBase(char c, int base)
-		{
-			if (c >= '0' && c <= '9')
-			{
-				return true;
-			}
-			const char lower = static_cast<char>(c | 0x20);
-			return base == 16 && lower >= 'a' && lower <= 'f';
-		}
 
 		bool directoryExists(const std::wstring& path)
 		{
@@ -234,36 +226,6 @@ namespace cfg
 		return std::strtol(text.substr(0, end).c_str(), nullptr, 10) == 1;
 	}
 
-	int Config::vkey(const std::string& key, int fallback) const
-	{
-		const int index = indexOf(key);
-		if (index < 0)
-		{
-			return fallback;
-		}
-
-		std::string text = trim(entries_[index].value);
-		int base = 10;
-		if (text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
-		{
-			text = text.substr(2);
-			base = 16;
-		}
-
-		std::size_t end = 0;
-		while (end < text.size() && isDigitInBase(text[end], base))
-		{
-			++end;
-		}
-		if (end == 0)
-		{
-			return 0;
-		}
-
-		const long value = std::strtol(text.substr(0, end).c_str(), nullptr, base);
-		return (value > 0 && value <= 0xFF) ? static_cast<int>(value) : 0;
-	}
-
 	void Config::set(const std::string& key, const std::string& value)
 	{
 		const int index = indexOf(key);
@@ -278,11 +240,10 @@ namespace cfg
 		set(key, on ? "1" : "0");
 	}
 
-	void Config::setVkey(const std::string& key, int virtualKey)
+	void Config::erase(const std::string& key)
 	{
-		char buffer[16]{};
-		std::snprintf(buffer, sizeof(buffer), "0x%02x", virtualKey & 0xFF);
-		set(key, buffer);
+		entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+			[&](const Entry& entry) { return entry.key == key; }), entries_.end());
 	}
 
 	std::wstring findConfig(const std::wstring& explicitPath)

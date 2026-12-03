@@ -119,16 +119,9 @@ inline auto Live_Base_UserGetName = reinterpret_cast<UINT8(__fastcall*)(UINT8 * 
 inline auto Live_UserGetName = reinterpret_cast<bool(__fastcall*)(ControllerIndex_t controllerIndex, char* buf, int bufSize)>REBASE(0x1EBB200);
 inline auto Mods_SubscribeUGC = reinterpret_cast<bool(__fastcall*)(__int64 a1)>REBASE(0x20CB0C0);
 inline auto UI_BrowserOpen = reinterpret_cast<char(__fastcall*)(__int64 a1)>REBASE(0x1EA4E30);
-inline auto UserHasLicenseForApp = reinterpret_cast<bool(__fastcall*)(__int64 mapInfo, __int64* userObj)>REBASE(0x1EAAD60);
 inline auto LiveInvites_JoinMessageAction = reinterpret_cast<void(__fastcall*)(unsigned int localControllerIndex, DWORD* from, __int64 recepientXUID)>REBASE(0x1E72040);
 inline auto LiveInvites_AcceptInvite = reinterpret_cast<void(__fastcall*)(unsigned int controllerIndex, DWORD* message, __int64 recepientXUID)>REBASE(0x1E19B30);
 inline auto LiveInvites_SendJoinInfo = reinterpret_cast<__int64(__fastcall*)(unsigned int controllerIndex, __int64 recepientXUID, __int64 a3)>REBASE(0x1E724A0);
-inline auto LiveEntitlements_IsEntitlementActiveForController = reinterpret_cast<bool(__fastcall*)(ControllerIndex_t controllerIndex, int incentiveId)>REBASE(0x1E06110);
-inline auto LiveInventory_AreExtraSlotsPurchased = reinterpret_cast<bool(__fastcall*)(ControllerIndex_t controllerIndex)>REBASE(0x1DFC580);
-inline auto LiveInventory_IsValid = reinterpret_cast<bool(__fastcall*)(ControllerIndex_t controllerIndex)>REBASE(0x1DFDFE0);
-inline auto LiveInventory_GetItemQuantity = reinterpret_cast<__int64(__fastcall*)(ControllerIndex_t controllerIndex, int itemId)>REBASE(0x1DFCC60);
-inline auto Mods_IsModsLoaded = reinterpret_cast<bool(__fastcall*)()>REBASE(0x20C8F60);
-inline auto Mods_IsModsLoaded_1 = reinterpret_cast<bool(__fastcall*)()>REBASE(0x20C9AE0);
 // The factory spin: a real server transaction, so what it grants is kept.
 // Verified on this build at February RVA 0x1E760B0 (live 0x1E759F0).
 inline auto Loot_BuyCrate = reinterpret_cast<bool(__fastcall*)(int controllerIndex, int crateType, unsigned int currencyType)>REBASE(0x1E760B0);

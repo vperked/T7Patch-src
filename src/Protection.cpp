@@ -10,10 +10,6 @@
 
 bool Protection::IsFriendsOnly = false;
 bool Protection::IsAutoInstallModsEnabled = false;
-bool Protection::IsUnlockAllEnabled = UNLOCK_ALL_DEFAULT;
-int Protection::UnlockAllKey = UNLOCK_ALL_DEFAULT_KEY;
-int Protection::SpoofGumCount = SPOOF_GUM_COUNT;
-int Protection::SpoofItemCount = SPOOF_ITEM_COUNT;
 __int64 Protection::PrivatePassword[3] = {};
 char Protection::CustomName[16] = { 0 };
 Protection::PacketInspector Protection::handle_packet_callbacks[256] = {};
@@ -57,24 +53,6 @@ EXPORT void SetFriendsOnly(bool isFriendsOnly)
 EXPORT void SetAutoInstallMods(bool isEnabled)
 {
 	Protection::IsAutoInstallModsEnabled = isEnabled;
-}
-
-EXPORT void SetUnlockAll(bool isEnabled)
-{
-	Protection::IsUnlockAllEnabled = isEnabled;
-}
-
-// Virtual-key code (VK_*) of the in-game "unlock all" toggle; 0 disables it.
-EXPORT void SetUnlockAllKey(int virtualKey)
-{
-	Protection::UnlockAllKey = (virtualKey > 0 && virtualKey <= 0xFF) ? virtualKey : 0;
-}
-
-// Clamped to the byte the game stores these quantities in.
-EXPORT void SetSpoofCounts(int gumCount, int itemCount)
-{
-	Protection::SpoofGumCount = std::clamp(gumCount, 0, 255);
-	Protection::SpoofItemCount = std::clamp(itemCount, 0, 255);
 }
 
 EXPORT void SetPlayerName(const char* name)
@@ -260,10 +238,6 @@ namespace
 
 bool Protection::GetOwnsContent(INT64 _interface, INT32 itemid)
 {
-	#if SPOOF_OWNERSHIP
-		return IsModeContentFilePresent(itemid);
-	#endif
-
 	if (bool cached = false; cachedAnswer(installedDlcContent, itemid, cached))
 	{
 		return cached;
@@ -278,10 +252,6 @@ bool Protection::GetOwnsContent(INT64 _interface, INT32 itemid)
 
 bool Protection::GetOwnsContent2(INT64 _interface, INT32 itemid)
 {
-	#if SPOOF_OWNERSHIP
-		return IsModeContentFilePresent(itemid);
-	#endif
-
 	if (bool cached = false; cachedAnswer(subscribedAppContent, itemid, cached))
 	{
 		return cached;
@@ -536,27 +506,6 @@ namespace
 		return parsed.ec == std::errc{} ? value : 0;
 	}
 
-	// Parses a virtual-key code, decimal or 0x-prefixed hex (VK_F10 is 0x79).
-	// Anything unparsable disables the hotkey rather than binding a random key.
-	int parse_vkey(std::string_view text)
-	{
-		text = trim(text);
-		int base = 10;
-		if (text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
-		{
-			text.remove_prefix(2);
-			base = 16;
-		}
-
-		int value = 0;
-		const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value, base);
-		if (parsed.ec != std::errc{} || value <= 0 || value > 0xFF)
-		{
-			return 0;
-		}
-		return value;
-	}
-
 	struct patch_config
 	{
 		static constexpr std::size_t MaxPasswordLength = 1023;
@@ -564,7 +513,6 @@ namespace
 		std::string playername = "Unknown Soldier";
 		bool isfriendsonly = true;
 		bool autoinstallmods = false;
-		bool unlockall = UNLOCK_ALL_DEFAULT;
 		bool unlockprofile = false;
 		// Which parts of a profile write to perform.
 		bool unlock_items = true;
@@ -572,9 +520,11 @@ namespace
 		bool unlock_pro = true;
 		bool unlock_bits = true;
 		bool unlock_music = true;
+		// Off by default: both reach far more of the tree than the categories
+		// above, and neither is part of what "unlock the items" has always meant.
+		bool unlock_camos = false;
+		bool unlock_missions = false;
 		std::string unlock_custom;
-		int gumcount = SPOOF_GUM_COUNT;
-		int itemcount = SPOOF_ITEM_COUNT;
 		int unlock_level = UNLOCK_WEAPON_LEVEL;
 		bool unlock_upload = true;
 		int gumspin = 0;
@@ -583,7 +533,6 @@ namespace
 		// Which session mode's stats tree the stats writer and dump work on:
 		// auto, mp, zm or cp (see stats_ddl::Tree).
 		std::string statsmode = "auto";
-		int unlockallkey = UNLOCK_ALL_DEFAULT_KEY;
 		std::string networkpassword;
 		bool exists = false;
 		std::filesystem::file_time_type modified{};
@@ -627,17 +576,15 @@ namespace
 				outfile << "playername=" << playername << '\n';
 				outfile << "isfriendsonly=" << (isfriendsonly ? 1 : 0) << '\n';
 				outfile << "autoinstallmods=" << (autoinstallmods ? 1 : 0) << '\n';
-				outfile << "unlockall=" << (unlockall ? 1 : 0) << '\n';
-				outfile << "unlockallkey=0x" << std::hex << unlockallkey << std::dec << '\n';
 				outfile << "unlockprofile=" << (unlockprofile ? 1 : 0) << '\n';
 				outfile << "unlock_items=" << (unlock_items ? 1 : 0) << '\n';
 				outfile << "unlock_levels=" << (unlock_levels ? 1 : 0) << '\n';
 				outfile << "unlock_pro=" << (unlock_pro ? 1 : 0) << '\n';
 				outfile << "unlock_bits=" << (unlock_bits ? 1 : 0) << '\n';
 				outfile << "unlock_music=" << (unlock_music ? 1 : 0) << '\n';
+				outfile << "unlock_camos=" << (unlock_camos ? 1 : 0) << '\n';
+				outfile << "unlock_missions=" << (unlock_missions ? 1 : 0) << '\n';
 				outfile << "unlock_custom=" << unlock_custom << '\n';
-				outfile << "gumcount=" << gumcount << '\n';
-				outfile << "itemcount=" << itemcount << '\n';
 				outfile << "unlock_level=" << unlock_level << '\n';
 				outfile << "unlock_upload=" << (unlock_upload ? 1 : 0) << '\n';
 				outfile << "gumspin=" << gumspin << '\n';
@@ -694,9 +641,6 @@ namespace
 				case FNV32("autoinstallmods"):
 					autoinstallmods = parse_flag(value) == 1;
 					break;
-				case FNV32("unlockall"):
-					unlockall = parse_flag(value) == 1;
-					break;
 				case FNV32("unlockprofile"):
 					unlockprofile = parse_flag(value) == 1;
 					break;
@@ -715,14 +659,14 @@ namespace
 				case FNV32("unlock_music"):
 					unlock_music = parse_flag(value) == 1;
 					break;
+				case FNV32("unlock_camos"):
+					unlock_camos = parse_flag(value) == 1;
+					break;
+				case FNV32("unlock_missions"):
+					unlock_missions = parse_flag(value) == 1;
+					break;
 				case FNV32("unlock_custom"):
 					unlock_custom = value;
-					break;
-				case FNV32("gumcount"):
-					gumcount = parse_flag(value);
-					break;
-				case FNV32("itemcount"):
-					itemcount = parse_flag(value);
 					break;
 				case FNV32("unlock_level"):
 					unlock_level = parse_flag(value);
@@ -748,9 +692,6 @@ namespace
 					statsmode = stats_ddl::TreeName(parsed);
 					break;
 				}
-				case FNV32("unlockallkey"):
-					unlockallkey = parse_vkey(value);
-					break;
 				case FNV32("networkpassword"):
 					if (value.size() > MaxPasswordLength)
 					{
@@ -807,10 +748,8 @@ namespace
 
 	patch_config user_config;
 	worker_thread config_worker;
-	worker_thread hotkey_worker;
-	// user_config is touched by the config watcher and by the hotkey watcher
-	// (which rewrites the file when the toggle flips), so every read, write and
-	// save of it is serialised.
+	// user_config is touched by the config watcher thread and by start-up, so
+	// every read, write and save of it is serialised.
 	std::mutex config_mutex;
 
 	void apply_settings()
@@ -818,9 +757,6 @@ namespace
 		SetPlayerName(user_config.playername.c_str());
 		SetFriendsOnly(user_config.isfriendsonly);
 		SetAutoInstallMods(user_config.autoinstallmods);
-		SetUnlockAll(user_config.unlockall);
-		SetUnlockAllKey(user_config.unlockallkey);
-		SetSpoofCounts(user_config.gumcount, user_config.itemcount);
 
 		// A non-zero count starts a run; the patch stops by itself when a
 		// spend is refused. The config is re-applied on every edit of the file
@@ -872,6 +808,8 @@ namespace
 		selection.pro = user_config.unlock_pro;
 		selection.bits = user_config.unlock_bits;
 		selection.music = user_config.unlock_music;
+		selection.camos = user_config.unlock_camos;
+		selection.missions = user_config.unlock_missions;
 		selection.custom = user_config.unlock_custom;
 		selection.weaponLevel = user_config.unlock_level;
 		selection.upload = user_config.unlock_upload;
@@ -927,59 +865,6 @@ namespace
 				user_config.loadfrom(PATCH_CONFIG_LOCATION);
 				apply_settings();
 			}
-		}
-
-		return 0;
-	}
-
-	// True while the game's own window has keyboard focus, so the hotkey does
-	// not fire while the player is typing in another application.
-	bool game_window_has_focus()
-	{
-		DWORD pid = 0;
-		if (!GetWindowThreadProcessId(GetForegroundWindow(), &pid))
-		{
-			return false;
-		}
-		return pid == GetCurrentProcessId();
-	}
-
-	void toggle_unlock_all()
-	{
-		const std::lock_guard<std::mutex> lock(config_mutex);
-
-		user_config.unlockall = !user_config.unlockall;
-		SetUnlockAll(user_config.unlockall);
-
-		// Remember the choice across restarts.
-		user_config.saveto(PATCH_CONFIG_LOCATION);
-
-		OutputDebugStringA(user_config.unlockall
-			? "T7 Patch: unlock all enabled.\n"
-			: "T7 Patch: unlock all disabled.\n");
-	}
-
-	DWORD WINAPI HotkeyThread(LPVOID)
-	{
-		bool was_down = false;
-
-		// 50 ms is short enough that a normal keypress is never missed and the
-		// thread still sleeps ~99% of the time.
-		while (hotkey_worker.wait(50))
-		{
-			const int key = Protection::UnlockAllKey;
-			if (key <= 0)
-			{
-				was_down = false;
-				continue;
-			}
-
-			const bool is_down = (GetAsyncKeyState(key) & 0x8000) != 0;
-			if (is_down && !was_down && game_window_has_focus())
-			{
-				toggle_unlock_all();
-			}
-			was_down = is_down;
 		}
 
 		return 0;
@@ -1193,12 +1078,10 @@ void Protection::install()
 
 	load_settings_initial();
 	config_worker.start(MainThread);
-	hotkey_worker.start(HotkeyThread);
 }
 
 void Protection::stop_background_tasks()
 {
-	hotkey_worker.stop();
 	config_worker.stop();
 }
 

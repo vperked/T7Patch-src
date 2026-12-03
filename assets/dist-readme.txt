@@ -32,15 +32,13 @@ happened, whether it worked, how long it took, and why when it did not.
 
 Unlock All
 ----------
-While the patch is running the game is told you own every map pack, DLC weapon,
-loot item and gobblegum. That part only lasts while the patch is running.
+Writes the unlockable content into your profile - weapons, camos, weapon
+levels, pro versions, music, calling cards. That part is permanent: the game
+syncs it, and there is no button that takes it back out. Think before you
+press it if you care about your current profile.
 
-It ALSO writes the unlockable content into your profile - weapons, camos,
-weapon levels, pro versions, music, calling cards. That part is permanent. The
-game syncs it, and turning Unlock All back off does not remove it. Think before
-you press it if you care about your current profile.
-
-F10 toggles Unlock All in game. You can change the key in the window.
+It does not give you DLC map packs, DLC weapons, gobblegums or Liquid
+Divinium. Those are owned on the game's servers, and the patch cannot add them.
 
 Settings
 --------

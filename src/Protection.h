@@ -41,17 +41,6 @@ public:
 	static char lobbyMsgCpy[0x50];
 	static bool IsFriendsOnly;
 	static bool IsAutoInstallModsEnabled;
-	// "Unlock All": spoofs every entitlement/inventory/licence query so all DLC,
-	// maps, loot items, gobblegums and extra class slots read as owned. Read from
-	// game threads inside the hooks in Hooks.cpp, written by the hotkey watcher
-	// and by t7patch.conf reloads.
-	static bool IsUnlockAllEnabled;
-	// Virtual-key code that toggles the above, or 0 to disable the hotkey.
-	static int UnlockAllKey;
-	// How much of each item the spoof reports: gobblegums get their own
-	// count because the factory shows it, everything else is a quantity.
-	static int SpoofGumCount;
-	static int SpoofItemCount;
 
 	static void install();
 	static void uninstall();
