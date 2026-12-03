@@ -5,6 +5,7 @@
 #include "LootSpin.h"
 #include "StatsEditor.h"
 #include "ReliableAckFix.h"
+#include "ReportLog.h"
 
 #if defined(_MSC_VER)
 void* pOriginalGSFailure = nullptr;
@@ -12,6 +13,302 @@ void* pOriginalGSFailure = nullptr;
 
 namespace hooks {
 
+	// --- IP privacy ------------------------------------------------------------
+	// Ported from Scroptss/T7Patch-src 937317d ("Add IP Spoofing"). BO3 hands
+	// every lobby member's real address to Demonware and to the other players in
+	// the lobby, which is how a lobby turns into an IP list. These three hooks
+	// rewrite the address fields in the outgoing copies: the public IPv4 becomes
+	// a reserved placeholder and any private or loopback address is zeroed.
+	//
+	// Each one edits a private copy and leaves the game's own buffer untouched,
+	// and each only fires when its caller is the exact call site this was
+	// reverse engineered against, so no other user of these functions is
+	// affected. Addresses belonging to other players are left alone - only what
+	// we send about ourselves is rewritten.
+	namespace ip_privacy
+	{
+		// February2026 RVAs; bo3::address() shifts them for the September build.
+		// All nine were checked against a September full dump: the prologues
+		// match and each call site really does reach its function.
+		constexpr std::uintptr_t senderRva = 0x1ED8680;               // LobbySendMemberInfo
+		constexpr std::uintptr_t senderCallRva = 0x1ED8C6C;
+		constexpr std::uintptr_t serializeRva = 0x2887EF0;            // CommonAddr serialize
+		constexpr std::uintptr_t serializeCallRva = 0x28F1517;
+		constexpr std::uintptr_t lobbyStateSerializeCallRva = 0x1EE9F67;
+		constexpr std::uintptr_t inviteSerializeCallRva = 0x1E72572;
+		constexpr std::uintptr_t localXuidRva = 0x1EBAD60;            // is-this-XUID-ours
+		constexpr std::uintptr_t infoSendRva = 0x1ED3D20;             // LobbySendInfoResponse
+		constexpr std::uintptr_t infoSendCallRva = 0x1ED6488;
+
+		// A serialized address blob is five candidate addresses of six bytes
+		// (4-byte IPv4 + 2-byte port), with the public address at 0x1E.
+		constexpr std::size_t addressSlots = 5;
+		constexpr std::size_t addressSlotSize = 6;
+		constexpr std::size_t ipv4Offset = 0x1E;
+
+		constexpr std::size_t commonAddrValid = 0xB0;
+		constexpr std::size_t memberSize = 0x518;
+		constexpr std::size_t memberAddressOffset = 0x4ED;
+		constexpr std::size_t infoMessageSize = 0x150;
+		constexpr std::size_t infoFirstLobby = 0x10;
+		constexpr std::size_t infoLobbySize = 0xA0;    // dump: `add rdi, 0xa0`
+		constexpr std::size_t infoLobbyCount = 2;      // dump: `cmp esi, 2`
+		constexpr std::size_t infoHostXuid = 0x08;
+		constexpr std::size_t infoAddress = 0x49;
+
+		// Both stack copies stay inside themselves whatever the game does.
+		static_assert(memberAddressOffset + ipv4Offset + 4 <= memberSize);
+		static_assert(infoFirstLobby + (infoLobbyCount - 1) * infoLobbySize +
+			infoAddress + ipv4Offset + 4 <= infoMessageSize);
+
+		// RFC 5737 TEST-NET-1, reserved for documentation and examples.
+		// Upstream wrote 1.1.1.1, which is valid-looking but is Cloudflare's
+		// real public resolver - it belongs to somebody, so anything that does
+		// try to reach the address we advertise hits their service instead.
+		// 192.0.2.1 is equally valid-looking and routes nowhere.
+		constexpr unsigned char placeholderIpv4[4] = { 192, 0, 2, 1 };
+
+		using tLobbySendMemberInfo = bool(__fastcall*)(ControllerIndex_t, NetChanMsgType_e,
+			LobbyModule, netadr_t, std::uint64_t, void*);
+		using tCommonAddrSerialize = void(__fastcall*)(const void*, char*);
+		using tLobbySendInfoResponse = bool(__fastcall*)(int, const std::uint64_t*, int, void*);
+
+		tLobbySendMemberInfo LobbySendMemberInfo = nullptr;
+		tCommonAddrSerialize CommonAddrSerialize = nullptr;
+		tLobbySendInfoResponse LobbySendInfoResponse = nullptr;
+
+		inline std::uintptr_t Addr(std::uintptr_t februaryRva)
+		{
+			return static_cast<std::uintptr_t>(REBASE(februaryRva));
+		}
+
+		// Where a five-byte `call` at februaryRva returns to.
+		inline std::uintptr_t CallSite(std::uintptr_t februaryRva)
+		{
+			return Addr(februaryRva) + 5;
+		}
+
+		inline bool IsLocalXuid(std::uint64_t xuid)
+		{
+			return reinterpret_cast<bool(__fastcall*)(std::uint64_t)>(Addr(localXuidRva))(xuid);
+		}
+
+		// RFC 1918 private, RFC 6598 carrier-grade NAT, loopback and
+		// link-local. Every one of them describes the local network or the
+		// ISP's NAT layout and is no use to anyone outside it.
+		inline bool IsPrivateIpv4(const unsigned char* ip)
+		{
+			return ip[0] == 10 ||
+				(ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
+				(ip[0] == 192 && ip[1] == 168) ||
+				(ip[0] == 169 && ip[1] == 254) ||
+				(ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127) ||
+				ip[0] == 127;
+		}
+
+		void RedactPrivateAddress(char* blob)
+		{
+			for (std::size_t i = 0; i < addressSlots; ++i)
+			{
+				auto p = reinterpret_cast<unsigned char*>(blob) + i * addressSlotSize;
+				if (IsPrivateIpv4(p))
+				{
+					memset(p, 0, 4);
+				}
+			}
+		}
+
+		inline void SetPlaceholderIpv4(char* blob)
+		{
+			memcpy(blob + ipv4Offset, placeholderIpv4, sizeof(placeholderIpv4));
+		}
+
+		// memberSize and infoMessageSize carry no size immediate in either
+		// function, so they were confirmed from the callers' unwind data instead
+		// (.pdata RUNTIME_FUNCTION + UNWIND_INFO, read out of a September dump):
+		//
+		//   LobbySendMemberInfo's caller   (live rva 0x1ED83F0) allocates 0x5A0
+		//     and passes the message at rsp+0x70, so 0x530 bytes are available
+		//     and memberSize is 0x518.
+		//   LobbySendInfoResponse's caller (live rva 0x1ED5C20) allocates 0x190
+		//     and passes the message at rsp+0x30, so 0x160 bytes are available
+		//     and infoMessageSize is 0x150.
+		//
+		// Both copies therefore read inside the caller's own committed frame and
+		// cannot run off the end of a page; and since each detour only fires when
+		// the return address is that exact caller, the message cannot be anything
+		// else. An earlier version checked the source with VirtualQuery on every
+		// send - the unwind data makes that unnecessary.
+
+		// NOTE for all three detours: T7_RETURN_ADDRESS() is expanded directly in
+		// the detour body on purpose. Behind a helper function it would report
+		// the helper's caller whenever the compiler declined to inline it, which
+		// is a silently wrong answer rather than a build error.
+		bool __fastcall hkLobbySendMemberInfo(ControllerIndex_t controller, NetChanMsgType_e channel,
+			LobbyModule module, netadr_t address, std::uint64_t xuid, void* message)
+		{
+			const auto from = reinterpret_cast<std::uintptr_t>(T7_RETURN_ADDRESS());
+			if (message && from == CallSite(senderCallRva) && !IsLocalXuid(xuid))
+			{
+				alignas(8) unsigned char copy[memberSize];
+				memcpy(copy, message, sizeof(copy));
+				auto blob = reinterpret_cast<char*>(copy) + memberAddressOffset;
+				RedactPrivateAddress(blob);
+				SetPlaceholderIpv4(blob);
+				return LobbySendMemberInfo(controller, channel, module, address, xuid, copy);
+			}
+			return LobbySendMemberInfo(controller, channel, module, address, xuid, message);
+		}
+
+		void __fastcall hkCommonAddrSerialize(const void* common, char* buffer)
+		{
+			const auto from = reinterpret_cast<std::uintptr_t>(T7_RETURN_ADDRESS());
+			CommonAddrSerialize(common, buffer);
+			if (!common || !buffer ||
+				!*(reinterpret_cast<const unsigned char*>(common) + commonAddrValid))
+			{
+				return;
+			}
+
+			const bool lobbyState = from == CallSite(lobbyStateSerializeCallRva);
+			const bool invite = from == CallSite(inviteSerializeCallRva);
+			const bool serialize = from == CallSite(serializeCallRva);
+			if (!lobbyState && !invite && !serialize)
+			{
+				return;
+			}
+
+			RedactPrivateAddress(buffer);
+			// The lobby-state copy keeps its public address: peers need it to
+			// reach the host. Only the invite and the Demonware-bound copy lose
+			// it.
+			if (invite || serialize)
+			{
+				SetPlaceholderIpv4(buffer);
+			}
+		}
+
+		bool __fastcall hkLobbySendInfoResponse(int controller, const std::uint64_t* recipients,
+			int count, void* message)
+		{
+			const auto from = reinterpret_cast<std::uintptr_t>(T7_RETURN_ADDRESS());
+			// The dump shows this call site passing `mov r8d, 1`, so one
+			// recipient is the shape this was written against; anything else is
+			// a message we do not understand and leave alone.
+			if (!message || from != CallSite(infoSendCallRva) || !recipients || count != 1 ||
+				!recipients[0] || IsLocalXuid(recipients[0]))
+			{
+				return LobbySendInfoResponse(controller, recipients, count, message);
+			}
+
+			alignas(8) unsigned char copy[infoMessageSize];
+			memcpy(copy, message, sizeof(copy));
+			for (std::size_t i = 0; i < infoLobbyCount; ++i)
+			{
+				auto lobby = copy + infoFirstLobby + i * infoLobbySize;
+				std::uint64_t hostXuid;
+				memcpy(&hostXuid, lobby + infoHostXuid, sizeof(hostXuid));
+				// Only lobbies we are hosting - the only address here that is
+				// ours to rewrite.
+				if (!lobby[0] || !IsLocalXuid(hostXuid))
+				{
+					continue;
+				}
+				auto blob = reinterpret_cast<char*>(lobby + infoAddress);
+				RedactPrivateAddress(blob);
+				SetPlaceholderIpv4(blob);
+			}
+			return LobbySendInfoResponse(controller, recipients, count, copy);
+		}
+
+		// Is `site` a five-byte `call target`?
+		bool MatchesCall(std::uintptr_t site, std::uintptr_t target)
+		{
+			const auto p = reinterpret_cast<const unsigned char*>(site);
+			if (p[0] != 0xE8)
+			{
+				return false;
+			}
+			std::int32_t displacement;
+			memcpy(&displacement, p + 1, sizeof(displacement));
+			return site + 5 + static_cast<std::int64_t>(displacement) == target;
+		}
+
+		// The four prologues, plus proof that each call site really does call the
+		// function it is supposed to reach. These hooks edit live outgoing lobby
+		// traffic at hardcoded structure offsets, so if the game ever moves under
+		// us the feature has to stay off rather than corrupt packets.
+		bool SignaturesMatch()
+		{
+			static const unsigned char senderBytes[] =
+				{ 0x40, 0x53, 0x55, 0x56, 0x57, 0xB8, 0xC8, 0x00, 0x02, 0x00 };
+			static const unsigned char serializerBytes[] =
+				{ 0x40, 0x55, 0x56, 0x57, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00 };
+			static const unsigned char localBytes[] =
+				{ 0x48, 0x8B, 0xD1, 0x48, 0x85, 0xC9, 0x74, 0x1F };
+			static const unsigned char infoBytes[] =
+				{ 0x40, 0x53, 0x55, 0x56, 0x57, 0xB8, 0x98, 0x00, 0x02, 0x00 };
+
+			return !memcmp(reinterpret_cast<const void*>(Addr(senderRva)), senderBytes, sizeof(senderBytes)) &&
+				!memcmp(reinterpret_cast<const void*>(Addr(serializeRva)), serializerBytes, sizeof(serializerBytes)) &&
+				!memcmp(reinterpret_cast<const void*>(Addr(localXuidRva)), localBytes, sizeof(localBytes)) &&
+				!memcmp(reinterpret_cast<const void*>(Addr(infoSendRva)), infoBytes, sizeof(infoBytes)) &&
+				MatchesCall(Addr(senderCallRva), Addr(senderRva)) &&
+				MatchesCall(Addr(lobbyStateSerializeCallRva), Addr(serializeRva)) &&
+				MatchesCall(Addr(inviteSerializeCallRva), Addr(serializeRva)) &&
+				MatchesCall(Addr(infoSendCallRva), Addr(infoSendRva)) &&
+				MatchesCall(Addr(serializeCallRva), Addr(serializeRva));
+		}
+
+		// Every exit reports, because the dangerous failure here is a silent
+		// one: if a game update moves this code the signature check declines,
+		// the feature stays off and nothing else looks any different - the
+		// address just starts going out in the clear again. A line in the log
+		// is what makes that visible.
+		void InstallHooks()
+		{
+			if (!bo3::supported_build())
+			{
+				t7::append_unlock_log("ip privacy: off (unsupported game build)");
+				return;
+			}
+			if (!SignaturesMatch())
+			{
+				t7::append_unlock_log("ip privacy: off (game code moved, signatures did not match)");
+				return;
+			}
+
+			struct Target { std::uintptr_t rva; LPVOID detour; LPVOID* original; };
+			const Target targets[] = {
+				{ senderRva,    reinterpret_cast<LPVOID>(hkLobbySendMemberInfo),   reinterpret_cast<LPVOID*>(&LobbySendMemberInfo) },
+				{ serializeRva, reinterpret_cast<LPVOID>(hkCommonAddrSerialize),   reinterpret_cast<LPVOID*>(&CommonAddrSerialize) },
+				{ infoSendRva,  reinterpret_cast<LPVOID>(hkLobbySendInfoResponse), reinterpret_cast<LPVOID*>(&LobbySendInfoResponse) },
+			};
+			constexpr std::size_t targetCount = sizeof(targets) / sizeof(targets[0]);
+
+			// All three or none. A half-installed set would redact the address in
+			// one outgoing copy and send it in the clear in another, which is
+			// worse than leaving the feature off.
+			for (std::size_t i = 0; i < targetCount; ++i)
+			{
+				if (MH_CreateHook(reinterpret_cast<LPVOID>(Addr(targets[i].rva)),
+					targets[i].detour, targets[i].original) == MH_OK)
+				{
+					continue;
+				}
+
+				while (i-- > 0)
+				{
+					MH_RemoveHook(reinterpret_cast<LPVOID>(Addr(targets[i].rva)));
+					*targets[i].original = nullptr;
+				}
+				t7::append_unlock_log("ip privacy: off (could not install the hooks)");
+				return;
+			}
+
+			t7::append_unlock_log("ip privacy: on");
+		}
+	}
 	namespace functions
 	{
 
@@ -802,6 +1099,7 @@ namespace hooks {
 
 	void ApplyHooks()
 	{
+		ip_privacy::InstallHooks();
 		campaign_fixes::InstallHooks();
 		lua_symbols::InstallHooks();
 		reliable_ack_fix::InstallHooks();   // on by default; T7_ENABLE_RELIABLEACK_FIX=0 to disable
