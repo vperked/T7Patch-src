@@ -45,7 +45,12 @@ typedef bool(__fastcall* tReadP2PPacket)(uintptr_t thisptr, void* pub_dest, unsi
 #define PTR_MsgMutableClientInfo_Package REBASE(0x1EC8400)
 #define PTR_MSG_WriteByte REBASE(0x20FF3C0)
 #define PTR_MSG_ReadData REBASE(0x20FD0B0)
-#define PTR_LobbyMsgRW_PrepReadData REBASE(0x1EEA150)
+// LobbyMsgRW_PrepReadData(LobbyMsg*, data, len): MSG_InitReadOnly, set cursize,
+// tail-jump into LobbyMsgRW_PrepReadMsg (0x1EEB8D0). Sep live RVA 0x1EE9E30.
+// This used to be 0x1EEA150, which is the `call` to it 0x20 bytes into
+// LobbyMsg_HandleIM (0x1EEA130): calling that ran HandleIM's tail on a foreign
+// stack frame and crashed reading "nonce" from a msg_t with no buffer.
+#define PTR_LobbyMsgRW_PrepReadData REBASE(0x1EEA4F0)
 #define PTR_LobbyMsgRW_PackageFloat REBASE(0x1EEA390)
 #define PTR_I_stricmp REBASE(0x227CB20)
 #define PTR_Cbuf_AddText REBASE(0x20DFF50)
