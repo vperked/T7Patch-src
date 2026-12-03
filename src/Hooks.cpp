@@ -40,26 +40,43 @@ namespace hooks {
 		constexpr std::uintptr_t infoSendRva = 0x1ED3D20;             // LobbySendInfoResponse
 		constexpr std::uintptr_t infoSendCallRva = 0x1ED6488;
 
-		// A serialized address blob is five candidate addresses of six bytes
-		// (4-byte IPv4 + 2-byte port), with the public address at 0x1E.
+		// A serialized address blob is 0x25 bytes, confirmed by reading the
+		// serializer: it loops `cmp edi, 5` over the candidate array at
+		// common+0x10 writing six bytes each (4-byte IPv4 + 2-byte port), so
+		// slots 0..4 fill 0x00..0x1D; then it serializes one more address from
+		// common+0x20 into the same buffer, which lands at 0x1E and is the
+		// public one; then it appends a single byte from common+0xA8 at 0x24.
+		// Nothing precedes slot 0 - a leading count byte would have put every
+		// offset here out by one.
 		constexpr std::size_t addressSlots = 5;
 		constexpr std::size_t addressSlotSize = 6;
 		constexpr std::size_t ipv4Offset = 0x1E;
-
-		constexpr std::size_t commonAddrValid = 0xB0;
+		constexpr std::size_t addressBlobSize = 0x25;
+		// Each of these was read out of the September dump rather than trusted.
+		// The two messages are not flat buffers that get sent: each is an object
+		// that a serializer walks field by field into the packet, so the offsets
+		// below are the ones those serializers use.
 		constexpr std::size_t memberSize = 0x518;
+		// 0x1ED9030: `lea r8, [rcx+0x4ed]`, `mov r9d, 0x25`, PackageGlob.
 		constexpr std::size_t memberAddressOffset = 0x4ED;
 		constexpr std::size_t infoMessageSize = 0x150;
+		// 0x1ED5B40: `lea rcx, [rax+rax*4]`, `shl rcx, 5` (x0xA0),
+		// `add rcx, 0x10`, `cmp edi, 2`.
 		constexpr std::size_t infoFirstLobby = 0x10;
-		constexpr std::size_t infoLobbySize = 0xA0;    // dump: `add rdi, 0xa0`
-		constexpr std::size_t infoLobbyCount = 2;      // dump: `cmp esi, 2`
+		constexpr std::size_t infoLobbySize = 0xA0;
+		constexpr std::size_t infoLobbyCount = 2;
+		// 0x1ED2C70: `lea r8, [rsi+8]` PackageXuid, `lea r8, [rsi+0x49]` with
+		// `mov r9d, 0x25` PackageGlob, and `cmp byte ptr [rsi], 0` for the
+		// per-record valid flag the detour reads as lobby[0].
 		constexpr std::size_t infoHostXuid = 0x08;
 		constexpr std::size_t infoAddress = 0x49;
 
-		// Both stack copies stay inside themselves whatever the game does.
-		static_assert(memberAddressOffset + ipv4Offset + 4 <= memberSize);
+		// Every blob sits whole inside the copy that holds it.
+		static_assert(ipv4Offset + 4 <= addressBlobSize);
+		static_assert(memberAddressOffset + addressBlobSize <= memberSize);
+		static_assert(infoAddress + addressBlobSize <= infoLobbySize);
 		static_assert(infoFirstLobby + (infoLobbyCount - 1) * infoLobbySize +
-			infoAddress + ipv4Offset + 4 <= infoMessageSize);
+			infoAddress + addressBlobSize <= infoMessageSize);
 
 		// RFC 5737 TEST-NET-1, reserved for documentation and examples.
 		// Upstream wrote 1.1.1.1, which is valid-looking but is Cloudflare's
@@ -106,7 +123,7 @@ namespace hooks {
 				ip[0] == 127;
 		}
 
-		void RedactPrivateAddress(char* blob)
+		void RedactPrivateSlots(char* blob)
 		{
 			for (std::size_t i = 0; i < addressSlots; ++i)
 			{
@@ -118,9 +135,24 @@ namespace hooks {
 			}
 		}
 
-		inline void SetPlaceholderIpv4(char* blob)
+		// Swap the public address for the placeholder, but only when there is
+		// one there: writing it over a blob the game left empty would advertise
+		// an address that does not exist.
+		//
+		// This replaces an `if (*(common + 0xB0))` gate carried over from
+		// upstream. That offset could not be confirmed - the serializer reads
+		// common+0x10, +0x1C, +0x20 and +0xA8 and never +0xB0 - and the
+		// direction of a wrong guess there is bad: a byte that happens to be
+		// zero would skip the redaction silently, which looks exactly like the
+		// feature working. The blob is in front of us, so test that instead.
+		void ReplacePublicAddress(char* blob)
 		{
-			memcpy(blob + ipv4Offset, placeholderIpv4, sizeof(placeholderIpv4));
+			auto ipv4 = reinterpret_cast<unsigned char*>(blob) + ipv4Offset;
+			if (!ipv4[0] && !ipv4[1] && !ipv4[2] && !ipv4[3])
+			{
+				return;
+			}
+			memcpy(ipv4, placeholderIpv4, sizeof(placeholderIpv4));
 		}
 
 		// memberSize and infoMessageSize carry no size immediate in either
@@ -153,8 +185,8 @@ namespace hooks {
 				alignas(8) unsigned char copy[memberSize];
 				memcpy(copy, message, sizeof(copy));
 				auto blob = reinterpret_cast<char*>(copy) + memberAddressOffset;
-				RedactPrivateAddress(blob);
-				SetPlaceholderIpv4(blob);
+				RedactPrivateSlots(blob);
+				ReplacePublicAddress(blob);
 				return LobbySendMemberInfo(controller, channel, module, address, xuid, copy);
 			}
 			return LobbySendMemberInfo(controller, channel, module, address, xuid, message);
@@ -164,8 +196,7 @@ namespace hooks {
 		{
 			const auto from = reinterpret_cast<std::uintptr_t>(T7_RETURN_ADDRESS());
 			CommonAddrSerialize(common, buffer);
-			if (!common || !buffer ||
-				!*(reinterpret_cast<const unsigned char*>(common) + commonAddrValid))
+			if (!buffer)
 			{
 				return;
 			}
@@ -178,13 +209,13 @@ namespace hooks {
 				return;
 			}
 
-			RedactPrivateAddress(buffer);
+			RedactPrivateSlots(buffer);
 			// The lobby-state copy keeps its public address: peers need it to
 			// reach the host. Only the invite and the Demonware-bound copy lose
 			// it.
 			if (invite || serialize)
 			{
-				SetPlaceholderIpv4(buffer);
+				ReplacePublicAddress(buffer);
 			}
 		}
 
@@ -215,8 +246,8 @@ namespace hooks {
 					continue;
 				}
 				auto blob = reinterpret_cast<char*>(lobby + infoAddress);
-				RedactPrivateAddress(blob);
-				SetPlaceholderIpv4(blob);
+				RedactPrivateSlots(blob);
+				ReplacePublicAddress(blob);
 			}
 			return LobbySendInfoResponse(controller, recipients, count, copy);
 		}
