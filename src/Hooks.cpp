@@ -16,9 +16,16 @@ namespace hooks {
 	// --- IP privacy ------------------------------------------------------------
 	// Ported from Scroptss/T7Patch-src 937317d ("Add IP Spoofing"). BO3 hands
 	// every lobby member's real address to Demonware and to the other players in
-	// the lobby, which is how a lobby turns into an IP list. These three hooks
-	// rewrite the address fields in the outgoing copies: the public IPv4 becomes
-	// a reserved placeholder and any private or loopback address is zeroed.
+	// the lobby. These three hooks zero every private, loopback, link-local or
+	// CGNAT address in the outgoing copies: those describe the local network
+	// and are no use to anyone outside it.
+	//
+	// The public address is deliberately left alone. Upstream replaced it with
+	// a placeholder, and that made every lobby unjoinable: BO3 is peer to peer,
+	// so the info response, the invite and the Demonware session copy are
+	// exactly how another player finds the address to send their join to.
+	// Nobody who can join is kept from the address anyway - it is the source
+	// of every packet we send them.
 	//
 	// Each one edits a private copy and leaves the game's own buffer untouched,
 	// and each only fires when its caller is the exact call site this was
@@ -71,19 +78,14 @@ namespace hooks {
 		constexpr std::size_t infoHostXuid = 0x08;
 		constexpr std::size_t infoAddress = 0x49;
 
-		// Every blob sits whole inside the copy that holds it.
+		// Every blob sits whole inside the copy that holds it, and the redaction
+		// loop stops short of the public address.
 		static_assert(ipv4Offset + 4 <= addressBlobSize);
+		static_assert(addressSlots * addressSlotSize <= ipv4Offset);
 		static_assert(memberAddressOffset + addressBlobSize <= memberSize);
 		static_assert(infoAddress + addressBlobSize <= infoLobbySize);
 		static_assert(infoFirstLobby + (infoLobbyCount - 1) * infoLobbySize +
 			infoAddress + addressBlobSize <= infoMessageSize);
-
-		// RFC 5737 TEST-NET-1, reserved for documentation and examples.
-		// Upstream wrote 1.1.1.1, which is valid-looking but is Cloudflare's
-		// real public resolver - it belongs to somebody, so anything that does
-		// try to reach the address we advertise hits their service instead.
-		// 192.0.2.1 is equally valid-looking and routes nowhere.
-		constexpr unsigned char placeholderIpv4[4] = { 192, 0, 2, 1 };
 
 		using tLobbySendMemberInfo = bool(__fastcall*)(ControllerIndex_t, NetChanMsgType_e,
 			LobbyModule, netadr_t, std::uint64_t, void*);
@@ -135,26 +137,6 @@ namespace hooks {
 			}
 		}
 
-		// Swap the public address for the placeholder, but only when there is
-		// one there: writing it over a blob the game left empty would advertise
-		// an address that does not exist.
-		//
-		// This replaces an `if (*(common + 0xB0))` gate carried over from
-		// upstream. That offset could not be confirmed - the serializer reads
-		// common+0x10, +0x1C, +0x20 and +0xA8 and never +0xB0 - and the
-		// direction of a wrong guess there is bad: a byte that happens to be
-		// zero would skip the redaction silently, which looks exactly like the
-		// feature working. The blob is in front of us, so test that instead.
-		void ReplacePublicAddress(char* blob)
-		{
-			auto ipv4 = reinterpret_cast<unsigned char*>(blob) + ipv4Offset;
-			if (!ipv4[0] && !ipv4[1] && !ipv4[2] && !ipv4[3])
-			{
-				return;
-			}
-			memcpy(ipv4, placeholderIpv4, sizeof(placeholderIpv4));
-		}
-
 		// memberSize and infoMessageSize carry no size immediate in either
 		// function, so they were confirmed from the callers' unwind data instead
 		// (.pdata RUNTIME_FUNCTION + UNWIND_INFO, read out of a September dump):
@@ -186,7 +168,6 @@ namespace hooks {
 				memcpy(copy, message, sizeof(copy));
 				auto blob = reinterpret_cast<char*>(copy) + memberAddressOffset;
 				RedactPrivateSlots(blob);
-				ReplacePublicAddress(blob);
 				return LobbySendMemberInfo(controller, channel, module, address, xuid, copy);
 			}
 			return LobbySendMemberInfo(controller, channel, module, address, xuid, message);
@@ -210,13 +191,6 @@ namespace hooks {
 			}
 
 			RedactPrivateSlots(buffer);
-			// The lobby-state copy keeps its public address: peers need it to
-			// reach the host. Only the invite and the Demonware-bound copy lose
-			// it.
-			if (invite || serialize)
-			{
-				ReplacePublicAddress(buffer);
-			}
 		}
 
 		bool __fastcall hkLobbySendInfoResponse(int controller, const std::uint64_t* recipients,
@@ -247,7 +221,6 @@ namespace hooks {
 				}
 				auto blob = reinterpret_cast<char*>(lobby + infoAddress);
 				RedactPrivateSlots(blob);
-				ReplacePublicAddress(blob);
 			}
 			return LobbySendInfoResponse(controller, recipients, count, copy);
 		}
