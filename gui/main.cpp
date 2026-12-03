@@ -72,6 +72,11 @@ namespace
 	constexpr int kEditLevel = 1005;
 	constexpr int kEditPrestige = 1006;
 	constexpr int kEditVials = 1007;
+	constexpr int kEditSpins = 1008;
+
+	// The patch never queues more than this many factory spins in one run
+	// (kMaximumSpins in src/LootSpin.cpp).
+	constexpr unsigned long long kMaxSpins = 1000;
 
 	// Liquid divinium.
 	//
@@ -209,16 +214,17 @@ namespace
 		return kStatsTrees[static_cast<int>(tree)];
 	}
 
-	// In tab-strip order; IdTabSetup..IdTabMaps follow the same order.
+	// In tab-strip order; IdTabSetup..IdTabFactory follow the same order.
 	enum class Tab
 	{
 		Setup,
 		Unlocks,
 		Stats,
 		Maps,
+		Factory,
 	};
 
-	constexpr int kTabCount = 4;
+	constexpr int kTabCount = 5;
 
 	enum WidgetId
 	{
@@ -227,12 +233,14 @@ namespace
 		IdTabUnlocks,
 		IdTabStats,
 		IdTabMaps,
+		IdTabFactory,
 		IdMapApply,
 		IdInject,
 		IdFriends,
 		IdMods,
 		IdAuto,
 		IdAutoUpdate,
+		IdAutoReload,
 		IdUnlock,
 		IdWriteItems,
 		IdWriteLevels,
@@ -240,7 +248,7 @@ namespace
 		IdWriteCamos,
 		IdWriteBits,
 		IdWriteMusic,
-		IdWriteCards,
+		IdWriteMarket,
 		IdWriteMissions,
 		IdWriteHistory,
 		IdWriteProfile,
@@ -251,6 +259,8 @@ namespace
 		IdApplyStat,
 		IdSetRank,
 		IdVialsApply,
+		IdSpin,
+		IdSpinStop,
 		IdStatRow,     // + row offset, see kStatRowBase
 	};
 
@@ -355,7 +365,12 @@ namespace
 	// testing agree. Filled in by layout().
 	struct Layout
 	{
-		RECT title{}, version{}, tabSetup{}, tabUnlocks{}, tabStats{}, tabMaps{}, headerRule{};
+		RECT title{}, version{}, tabSetup{}, tabUnlocks{}, tabStats{}, tabMaps{}, tabFactory{};
+		RECT headerRule{};
+
+		// Factory
+		RECT factoryIntro{}, factorySteps[3]{}, factoryRule{};
+		RECT spinsLabel{}, spinsField{}, spinsHint{};
 		// Maps
 		RECT mapsIntro{}, mapListLabel{}, mapStatListLabel{};
 		RECT mapRows[kMapCount]{}, mapStatRows[kMapStatCount]{};
@@ -365,7 +380,7 @@ namespace
 		RECT stateDot{}, stateLine{}, gateLine{}, setupRule1{};
 		RECT nameLabel{}, nameHint{}, nameField{};
 		RECT passwordLabel{}, passwordHint{}, passwordField{}, setupRule2{};
-		RECT optionLabels[4]{}, optionHints[4]{};
+		RECT optionLabels[5]{}, optionHints[5]{};
 
 		// Unlocks
 		RECT heroHint{}, unlockRule{}, writeLabel{}, writeHint{};
@@ -417,6 +432,10 @@ namespace
 		bool autoInstallMods = false;
 		bool autoInject = false;
 		bool autoUpdate = false;
+		// Watch the DLL on disk and hot-swap a new build into the running game.
+		// A development convenience, so the Setup row says as much and it stays
+		// off until asked for.
+		bool autoReload = false;
 
 		// What a stats write should touch.
 		bool writeItems = true;
@@ -428,17 +447,37 @@ namespace
 		// categories above, and neither is part of what Unlock All used to mean.
 		bool writeCamos = false;
 		bool writeMissions = false;
-		// Calling cards, driven through unlock_custom (see kCardEntries).
-		bool writeCards = false;
+		// Black market cosmetics (unlock_blackmarket).
+		bool writeMarket = false;
 		// Faked career counters, also through unlock_custom.
 		bool fakeHistory = false;
 
 		std::wstring patchDll;
 		inject::Status patch;
 		bool injecting = false;
+		// The injection in flight is replacing a patch already running.
+		bool replacing = false;
 		Stopwatch injectWatch;   // spans startInjection -> WM_INJECT_DONE
 		bool injectWhenGameAppears = false;
 		unsigned long lastTriedPid = 0;
+		// Last-seen write stamp of ui.patchDll. When auto-inject is on and a
+		// patch is already live, a change here means a new build landed on
+		// disk, so the timer hot-swaps it into the running game. Rebased on
+		// every injection so a swap never immediately re-triggers itself.
+		std::uint64_t patchDllStamp = 0;
+		// A build in progress is a file still being written. These hold the
+		// stamp of a change we have seen but not acted on yet, and how many
+		// ticks it has sat unchanged, so a half-linked image is never mapped.
+		std::uint64_t patchDllPending = 0;
+		int patchDllStableTicks = 0;
+		// How many consecutive ticks the gate has been open. Measured against
+		// the live game: uiRunning (s_runningUILevel) is 1 at the menu and 0 in
+		// a match, so ready() already keeps a swap out of a match - but a swap
+		// queued during one would otherwise fire the instant the player got
+		// back to the menu, which is the match/menu transition where the lobby
+		// object is remade and the stale-vtable hazard lives. Waiting for the
+		// gate to settle keeps the swap away from that moment.
+		int gateReadyTicks = 0;
 
 		// Stats editor
 		HWND searchField = nullptr;
@@ -446,6 +485,7 @@ namespace
 		HWND levelField = nullptr;
 		HWND prestigeField = nullptr;
 		HWND vialsField = nullptr;
+		HWND spinsField = nullptr;
 		StatsTree statsTree = StatsTree::Zombies;   // which name table is in use
 		int statScroll = 0;               // first visible match
 		int statSelected = -1;            // index into the name table
@@ -629,12 +669,12 @@ namespace
 	{
 		if (ui.injecting)
 		{
-			return L"Starting…";
+			return ui.replacing ? L"Reloading…" : L"Starting…";
 		}
 		switch (ui.patch.state)
 		{
 		case inject::State::PatchLoaded:
-			return L"Patch active";
+			return L"Reload build";
 		case inject::State::PatchNotLoaded:
 			return L"Turn on patch";
 		case inject::State::GameNotRunning:
@@ -895,13 +935,14 @@ namespace
 	{
 		Layout& box = ui.box;
 
-		// Header: wordmark, version, three tabs, one hairline.
+		// Header: wordmark, version, the tabs, one hairline.
 		box.title = makeRect(kMargin, 16, 320, 42);
 		box.version = makeRect(300, 20, kRight, 40);
 		box.tabSetup = makeRect(kMargin, 50, kMargin + 50, 78);
 		box.tabUnlocks = makeRect(kMargin + 74, 50, kMargin + 140, 78);
 		box.tabStats = makeRect(kMargin + 164, 50, kMargin + 212, 78);
 		box.tabMaps = makeRect(kMargin + 236, 50, kMargin + 284, 78);
+		box.tabFactory = makeRect(kMargin + 308, 50, kMargin + 372, 78);
 		box.headerRule = makeRect(0, 78, kWindowWidth, 79);
 
 		// Setup: where the patch stands, then the two fields, then options.
@@ -917,9 +958,10 @@ namespace
 		box.passwordField = makeRect(kMargin, 244, kRight, 276);
 		box.setupRule2 = makeRect(kMargin, 292, kRight, 293);
 
-		// Each option is a label with its own one-line explanation.
-		const int optionTops[4] = { 300, 338, 376, 414 };
-		for (int i = 0; i < 4; ++i)
+		// Each option is a label with its own one-line explanation. The fifth
+		// row ends at 486, clear of the footer rule at 504.
+		const int optionTops[5] = { 300, 338, 376, 414, 452 };
+		for (int i = 0; i < 5; ++i)
 		{
 			box.optionLabels[i] = makeRect(kMargin, optionTops[i], 496, optionTops[i] + 18);
 			box.optionHints[i] = makeRect(kMargin, optionTops[i] + 18, 496, optionTops[i] + 34);
@@ -941,6 +983,18 @@ namespace
 		box.vialsLabel = makeRect(kMargin, 464, 152, 482);
 		box.vialsHint = makeRect(kMargin, 482, 152, 498);
 		box.vialsField = makeRect(156, 466, 236, 498);
+
+		// Factory: what it does, how to use it, then the one count and its buttons.
+		box.factoryIntro = makeRect(kMargin, 92, kRight, 128);
+		for (int i = 0; i < 3; ++i)
+		{
+			const int top = 140 + i * 22;
+			box.factorySteps[i] = makeRect(kMargin, top, kRight, top + 20);
+		}
+		box.factoryRule = makeRect(kMargin, 214, kRight, 215);
+		box.spinsLabel = makeRect(kMargin, 226, 100, 258);
+		box.spinsField = makeRect(104, 226, 184, 258);
+		box.spinsHint = makeRect(kMargin, 268, kRight, 304);
 
 		// Stats editor: search, the pair of name tables, the list, one value.
 		box.statsIntro = makeRect(kMargin, 90, kRight, 108);
@@ -1000,13 +1054,15 @@ namespace
 		ui.widgets.push_back({ IdTabUnlocks, WidgetKind::TabStop, box.tabUnlocks, L"Unlocks" });
 		ui.widgets.push_back({ IdTabStats, WidgetKind::TabStop, box.tabStats, L"Stats" });
 		ui.widgets.push_back({ IdTabMaps, WidgetKind::TabStop, box.tabMaps, L"Maps" });
+		ui.widgets.push_back({ IdTabFactory, WidgetKind::TabStop, box.tabFactory, L"Factory" });
 
 		if (ui.tab == Tab::Setup)
 		{
 			ui.widgets.push_back({ IdInject, WidgetKind::Button,
 				makeRect(396, 96, kRight, 130), injectButtonLabel(), true });
-			const WidgetId options[4] = { IdFriends, IdMods, IdAuto, IdAutoUpdate };
-			for (int i = 0; i < 4; ++i)
+			const WidgetId options[5] = { IdFriends, IdMods, IdAuto, IdAutoUpdate,
+				IdAutoReload };
+			for (int i = 0; i < 5; ++i)
 			{
 				ui.widgets.push_back({ options[i], WidgetKind::Switch,
 					makeRect(528, optionTops[i], kRight, optionTops[i] + 22) });
@@ -1017,7 +1073,7 @@ namespace
 			ui.widgets.push_back({ IdUnlock, WidgetKind::Hero,
 				makeRect(kMargin, 92, kRight, 150) });
 			const WidgetId rows[9] = { IdWriteItems, IdWriteLevels, IdWritePro,
-				IdWriteCamos, IdWriteBits, IdWriteMusic, IdWriteCards,
+				IdWriteCamos, IdWriteBits, IdWriteMusic, IdWriteMarket,
 				IdWriteMissions, IdWriteHistory };
 			for (int i = 0; i < 9; ++i)
 			{
@@ -1057,6 +1113,13 @@ namespace
 			ui.widgets.push_back({ IdMapApply, WidgetKind::Button,
 				makeRect(312, 356, 440, 388), L"Apply", true });
 		}
+		else if (ui.tab == Tab::Factory)
+		{
+			ui.widgets.push_back({ IdSpin, WidgetKind::Button,
+				makeRect(196, 226, 296, 258), L"Spin", true });
+			ui.widgets.push_back({ IdSpinStop, WidgetKind::Button,
+				makeRect(304, 226, 404, 258), L"Stop" });
+		}
 
 		if (ui.updateAvailable)
 		{
@@ -1072,9 +1135,11 @@ namespace
 		const bool unlocks = ui.tab == Tab::Unlocks;
 		const bool stats = ui.tab == Tab::Stats;
 		const bool maps = ui.tab == Tab::Maps;
+		const bool factory = ui.tab == Tab::Factory;
 		placeField(ui.nameField, box.nameField, setup);
 		placeField(ui.passwordField, box.passwordField, setup);
 		placeField(ui.vialsField, box.vialsField, unlocks);
+		placeField(ui.spinsField, box.spinsField, factory);
 		placeField(ui.searchField, box.searchField, stats);
 		placeField(ui.levelField, box.levelField, stats);
 		placeField(ui.prestigeField, box.prestigeField, stats);
@@ -1111,13 +1176,14 @@ namespace
 		case IdMods:		return &ui.autoInstallMods;
 		case IdAuto:		return &ui.autoInject;
 		case IdAutoUpdate:	return &ui.autoUpdate;
+		case IdAutoReload:	return &ui.autoReload;
 		case IdWriteItems:	return &ui.writeItems;
 		case IdWriteLevels:	return &ui.writeLevels;
 		case IdWritePro:	return &ui.writePro;
 		case IdWriteCamos:	return &ui.writeCamos;
 		case IdWriteBits:	return &ui.writeBits;
 		case IdWriteMusic:	return &ui.writeMusic;
-		case IdWriteCards:	return &ui.writeCards;
+		case IdWriteMarket:	return &ui.writeMarket;
 		case IdWriteMissions:	return &ui.writeMissions;
 		case IdWriteHistory:	return &ui.fakeHistory;
 		default:			return nullptr;
@@ -1204,19 +1270,17 @@ namespace
 	}
 
 	// ---------------------------------------------------------------------
-	// Calling cards
+	// Black market: the old calling card entries
 	//
-	// The patch has no unlock_cards key: items, levels, pro, bits and music
-	// are the only categories StatsUnlock knows. Calling cards live in
-	// emblemstats/icons[1024] and emblemstats/backgrounds[800], each an
-	// emblemicon_s with purchased/markedold/unlocked bits - so the switch
-	// drives them through unlock_custom, which is the "anything the
-	// categories do not cover" list and already reaches them: applyPath()
-	// takes a wildcard on any component, capped well above 1024.
+	// The window used to drive calling cards through unlock_custom, because
+	// the patch had no key for them. It has one now - unlock_blackmarket,
+	// which covers these two arrays plus the paintshop layer count and the
+	// clan tag features - so the switch is an ordinary category flag and
+	// these four entries are only read, never written: a config saved by an
+	// older build turns the new flag on, and the next save drops them.
 	//
-	// These four entries belong to the switch. Everything else in
-	// unlock_custom is the user's own (the stats editor appends there too),
-	// so a write removes exactly these and puts them back only when on.
+	// Everything else in unlock_custom is the user's own (the stats editor
+	// appends there too), so a save removes exactly these four.
 	// ---------------------------------------------------------------------
 	const char* const kCardEntries[] = {
 		"emblemstats/icons[*]/unlocked=1",
@@ -1299,30 +1363,7 @@ namespace
 			std::end(kCardEntries);
 	}
 
-	// On only when every entry the switch owns is present.
-	bool customHasCards(const std::string& spec)
-	{
-		const std::vector<std::string> entries = splitCustom(spec);
-		return std::all_of(std::begin(kCardEntries), std::end(kCardEntries),
-			[&](const char* owned)
-			{
-				return std::find(entries.begin(), entries.end(), owned) != entries.end();
-			});
-	}
 
-	// Drops the switch's entries and, when it is on, puts them back at the end.
-	std::string withCards(const std::string& spec, bool on)
-	{
-		std::string out = withoutEntries(spec, isCardEntry);
-		if (on)
-		{
-			for (const char* owned : kCardEntries)
-			{
-				appendEntry(out, owned);
-			}
-		}
-		return out;
-	}
 
 	// ---------------------------------------------------------------------
 	// Faked career stats
@@ -1551,9 +1592,10 @@ namespace
 	}
 
 	// Both owned blocks in one call, in a fixed order so the file is stable.
-	std::string withExtras(const std::string& spec, bool cards, bool history)
+	std::string withExtras(const std::string& spec, bool history)
 	{
-		return withHistory(withCards(spec, cards), history);
+		// The card entries go unconditionally: unlock_blackmarket owns them now.
+		return withHistory(withoutEntries(spec, isCardEntry), history);
 	}
 
 	// Switches that map straight onto a config flag, with the default the
@@ -1571,10 +1613,14 @@ namespace
 		{ "autoinstallmods", false, &Ui::autoInstallMods },
 		{ "autoinject", false, &Ui::autoInject },
 		{ "autoupdate", false, &Ui::autoUpdate },
+		// Off by default, and deliberately its own switch rather than riding on
+		// autoinject: swapping the DLL under a running game is a developer's
+		// want, not something a player asks for by turning autoinject on.
+		{ "autoreload", false, &Ui::autoReload },
 	};
 
-	// The categories a profile write covers. Calling cards and career stats
-	// are switches too, but they live in unlock_custom (see withExtras).
+	// The categories a profile write covers. Career stats is a switch too,
+	// but it lives in unlock_custom (see withExtras).
 	constexpr FlagSwitch kCategoryFlags[] = {
 		{ "unlock_items", true, &Ui::writeItems },
 		{ "unlock_levels", true, &Ui::writeLevels },
@@ -1582,6 +1628,7 @@ namespace
 		{ "unlock_camos", false, &Ui::writeCamos },
 		{ "unlock_bits", true, &Ui::writeBits },
 		{ "unlock_music", true, &Ui::writeMusic },
+		{ "unlock_blackmarket", true, &Ui::writeMarket },
 		{ "unlock_missions", false, &Ui::writeMissions },
 	};
 
@@ -1601,7 +1648,6 @@ namespace
 			ui.*flag.value = ui.config.flag(flag.key, flag.fallback);
 		}
 		const std::string custom = ui.config.get("unlock_custom");
-		ui.writeCards = customHasCards(custom);
 		ui.fakeHistory = customHasHistory(custom);
 		ui.lastModified = ui.config.modified();
 	}
@@ -1622,7 +1668,7 @@ namespace
 			config.setFlag(flag.key, ui.*flag.value);
 		}
 		config.set("unlock_custom",
-			withExtras(config.get("unlock_custom"), ui.writeCards, ui.fakeHistory));
+			withExtras(config.get("unlock_custom"), ui.fakeHistory));
 	}
 
 	// Saves an edited copy of the config and makes it the one the window
@@ -1694,8 +1740,7 @@ namespace
 			}
 		}
 		const std::string custom = ui.config.get("unlock_custom");
-		if (ui.writeCards != customHasCards(custom) ||
-			ui.fakeHistory != customHasHistory(custom))
+		if (ui.fakeHistory != customHasHistory(custom))
 		{
 			return true;
 		}
@@ -1727,23 +1772,32 @@ namespace
 	DWORD WINAPI injectThread(LPVOID)
 	{
 		std::wstring message;
-		const bool ok = inject::run(ui.patchDll, message);
+		const bool ok = ui.replacing
+			? inject::reload(ui.patchDll, message)
+			: inject::run(ui.patchDll, message);
 		PostMessageW(ui.window, WM_INJECT_DONE, ok ? 1 : 0,
 			reinterpret_cast<LPARAM>(new std::wstring(std::move(message))));
 		return 0;
 	}
 
-	void startInjection()
+	void startInjection(bool replacing = false)
 	{
 		if (ui.injecting)
 		{
 			return;
 		}
 		ui.injecting = true;
+		ui.replacing = replacing;
+		// Whatever is on disk now is the build we are about to put in, so take
+		// its stamp as the baseline: the next change after this is the next
+		// build, not the one this injection already carried.
+		ui.patchDllStamp = util::fileStamp(ui.patchDll);
 		ui.injectWatch = Stopwatch{};
 		ui.injectWhenGameAppears = false;
 		refreshInjectLabel();
-		noteInfo(L"Starting the patch inside the game…");
+		noteInfo(replacing
+			? L"Swapping the new build in - the old one is unloaded first…"
+			: L"Starting the patch inside the game…");
 
 		const HANDLE thread = CreateThread(nullptr, 0, injectThread, nullptr, 0, nullptr);
 		if (!thread)
@@ -1776,7 +1830,9 @@ namespace
 		switch (ui.patch.state)
 		{
 		case inject::State::PatchLoaded:
-			noteInfo(L"The patch is already running in the game.");
+			// A patch is live, so this is a hot-swap: unload it and bring the
+			// build on disk in without restarting the game.
+			startInjection(true);
 			return;
 		case inject::State::PatchNotLoaded:
 			startInjection();
@@ -1826,6 +1882,64 @@ namespace
 		return start == end ? 0 : _wtoi(text.substr(start, end - start).c_str());
 	}
 
+	bool startsWith(const std::wstring& text, const wchar_t* head)
+	{
+		return text.rfind(head, 0) == 0;
+	}
+
+	// Every feature reports into the same log, so the window sees factory
+	// spins and stats dumps on this path too - not just profile writes. They
+	// are shown as they come: running one through the unlock reduction below
+	// found none of its markers and drew "0 custom, 0 items, 0 lvl, 0 pro, 0
+	// bits" over a run that was working perfectly.
+	bool noteOtherFeatureLine(const std::wstring& text)
+	{
+		if (startsWith(text, L"stats dump: "))
+		{
+			noteInfo(L"Stats: " + text.substr(12));
+			return true;
+		}
+		const bool spin = startsWith(text, L"spinning") || startsWith(text, L"spun ") ||
+			startsWith(text, L"factory spin: ") || startsWith(text, L"no spin") ||
+			startsWith(text, L"no spins");
+		if (!spin)
+		{
+			return false;
+		}
+		// The line already says it is a spin; the box puts "Spin: " in front,
+		// so the patch's own lead-in would read "Spin: spinning: 2 done".
+		std::wstring body = text;
+		if (startsWith(body, L"spinning: "))
+		{
+			body = body.substr(10);
+		}
+		else if (startsWith(body, L"spinning "))
+		{
+			body = body.substr(9);
+		}
+		else if (startsWith(body, L"factory spin: "))
+		{
+			body = L"captured " + body.substr(14);
+		}
+
+		// "spun 12 times" ends a run; a refusal or a missing capture ends it
+		// badly. Everything else is progress.
+		if (startsWith(text, L"spun "))
+		{
+			noteOk(L"Spin: " + body);
+		}
+		else if (text.find(L"stopped after") != std::wstring::npos ||
+			startsWith(text, L"no spin captured yet"))
+		{
+			noteFail(L"Spin: " + body);
+		}
+		else
+		{
+			noteInfo(L"Spin: " + body);
+		}
+		return true;
+	}
+
 	// The patch reports one long line into its log, and the part that says
 	// whether the write landed sits at the very end - exactly the part the
 	// box was cutting off. Reduce it to a verdict and the counts, and let
@@ -1840,6 +1954,11 @@ namespace
 			{
 				text = text.substr(close + 2);   // the box has its own clock
 			}
+		}
+
+		if (noteOtherFeatureLine(text))
+		{
+			return;
 		}
 
 		// Which tree it resolved to, from "(zm tree)".
@@ -1878,13 +1997,25 @@ namespace
 			return;
 		}
 
-		_snwprintf(line, 219, L"Patch: %ls%d custom, %d items, %d lvl, %d pro, %d bits",
+		// The patch only names these three when they were asked for, so a zero
+		// here means "not selected" and they stay off the line.
+		wchar_t extra[96]{};
+		const int camo = numberBefore(text, L" camo");
+		const int mission = numberBefore(text, L" mission");
+		const int market = numberBefore(text, L" black market");
+		if (camo > 0 || mission > 0 || market > 0)
+		{
+			_snwprintf(extra, 95, L", %d camo, %d mission, %d market",
+				camo, mission, market);
+		}
+		_snwprintf(line, 219, L"Patch: %ls%d custom, %d items, %d lvl, %d pro, %d bits%ls",
 			where.c_str(),
 			numberBefore(text, L" custom writes"),
 			numberBefore(text, L" purchased"),
 			numberBefore(text, L" at level"),
 			numberBefore(text, L" pro flags"),
-			numberBefore(text, L" unlock bytes"));
+			numberBefore(text, L" unlock bytes"),
+			extra);
 		noteOk(line);
 	}
 
@@ -2018,7 +2149,8 @@ namespace
 			{ ui.writeCamos,  L"Camo challenges — gold, diamond and dark matter" },
 			{ ui.writeBits,   L"Everything else marked as unlocked" },
 			{ ui.writeMusic,  L"Music tracks" },
-			{ ui.writeCards,  L"Calling cards — 1024 icons and 800 backgrounds" },
+			{ ui.writeMarket, L"Black market — calling cards, emblem icons, "
+			                  L"paintshop layers, clan tag features" },
 			{ ui.writeMissions, L"Campaign missions — every difficulty, accolades, "
 			                    L"collectibles (campaign tree only)" },
 			{ ui.fakeHistory, L"Random career stats — 23 counters" },
@@ -2051,7 +2183,6 @@ namespace
 		{
 			ui.*flag.value = true;
 		}
-		ui.writeCards = true;
 		ui.fakeHistory = true;
 
 		cfg::Config fresh;
@@ -2091,7 +2222,7 @@ namespace
 		}
 		const bool anySelected = std::any_of(std::begin(kCategoryFlags), std::end(kCategoryFlags),
 			[](const FlagSwitch& flag) { return ui.*flag.value; });
-		if (!anySelected && !ui.writeCards && !ui.fakeHistory)
+		if (!anySelected && !ui.fakeHistory)
 		{
 			noteFail(L"Save to my profile — nothing is selected. Turn on a group first.");
 			return;
@@ -2327,6 +2458,56 @@ namespace
 			L"factory in game.", watch);
 	}
 
+	// Factory tab: asks the patch to repeat the last factory spin it saw,
+	// `gumspin` times. Each spin is a real purchase the server makes, so it
+	// spends Liquid Divinium the account really has and the gums stay. A new
+	// gumspin_request each press is what makes the same count run again.
+	void onSpinClicked()
+	{
+		const Stopwatch watch;
+		if (!requirePatch(L"Spin"))
+		{
+			return;
+		}
+		unsigned long long count = 0;
+		if (!readValue(ui.spinsField, L"Spins", Bounds{ 1, kMaxSpins }, count))
+		{
+			return;
+		}
+
+		cfg::Config fresh;
+		if (!loadForEdit(fresh, watch))
+		{
+			return;
+		}
+		fresh.set("gumspin", std::to_string(count));
+		fresh.set("gumspin_request", std::to_string(GetTickCount64()));
+		if (!commitProfileWrite(fresh, watch))
+		{
+			return;
+		}
+		noteOk(L"Asked the patch for " + std::to_wstring(count) +
+			(count == 1 ? L" spin" : L" spins") +
+			L" — each one spends real Liquid Divinium.", watch);
+	}
+
+	void onSpinStopClicked()
+	{
+		const Stopwatch watch;
+		cfg::Config fresh;
+		if (!loadForEdit(fresh, watch))
+		{
+			return;
+		}
+		fresh.set("gumspin", "0");
+		if (!saveAndAdopt(fresh))
+		{
+			noteFail(L"Could not write " + ui.config.path(), watch);
+			return;
+		}
+		noteOk(L"Asked the patch to stop spinning.", watch);
+	}
+
 	void showTab(Tab tab)
 	{
 		ui.tab = tab;
@@ -2345,6 +2526,7 @@ namespace
 		case IdTabUnlocks:
 		case IdTabStats:
 		case IdTabMaps:
+		case IdTabFactory:
 			ui.hovered = IdNone;
 			showTab(static_cast<Tab>(widget.id - IdTabSetup));
 			break;
@@ -2383,6 +2565,12 @@ namespace
 		case IdVialsApply:
 			onVialsApplyClicked();
 			break;
+		case IdSpin:
+			onSpinClicked();
+			break;
+		case IdSpinStop:
+			onSpinStopClicked();
+			break;
 		case IdInject:
 			onInjectClicked();
 			break;
@@ -2390,13 +2578,14 @@ namespace
 		case IdMods:
 		case IdAuto:
 		case IdAutoUpdate:
+		case IdAutoReload:
 		case IdWriteItems:
 		case IdWriteLevels:
 		case IdWritePro:
 		case IdWriteCamos:
 		case IdWriteBits:
 		case IdWriteMusic:
-		case IdWriteCards:
+		case IdWriteMarket:
 		case IdWriteMissions:
 		case IdWriteHistory:
 			if (bool* value = switchValue(widget.id))
@@ -2548,7 +2737,8 @@ namespace
 	const RECT& tabBounds(Tab tab)
 	{
 		const RECT* const tabs[kTabCount] = {
-			&ui.box.tabSetup, &ui.box.tabUnlocks, &ui.box.tabStats, &ui.box.tabMaps };
+			&ui.box.tabSetup, &ui.box.tabUnlocks, &ui.box.tabStats, &ui.box.tabMaps,
+			&ui.box.tabFactory };
 		return *tabs[static_cast<int>(tab)];
 	}
 
@@ -2631,6 +2821,11 @@ namespace
 		{
 			paintRule(graphics, ui.box.mapValueRule);
 			paintFieldBox(graphics, ui.box.mapValueField);
+		}
+		else if (ui.tab == Tab::Factory)
+		{
+			paintRule(graphics, ui.box.factoryRule);
+			paintFieldBox(graphics, ui.box.spinsField);
 		}
 
 		for (const Widget& widget : ui.widgets)
@@ -2812,19 +3007,21 @@ namespace
 			drawText(dc, L"leave empty to let anyone in", ui.fontSub, theme::textFaint,
 				ui.box.passwordHint, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
-			const wchar_t* optionLabels[4] = {
+			const wchar_t* optionLabels[5] = {
 				L"Only friends can join my lobby",
 				L"Install Workshop mods automatically",
 				L"Turn the patch on by itself",
 				L"Install updates automatically",
+				L"Swap in a new build while the game runs",
 			};
-			const wchar_t* optionHints[4] = {
+			const wchar_t* optionHints[5] = {
 				L"Nobody else can find your game in the list.",
 				L"Mods a lobby needs are fetched before you join.",
 				L"No need to come back here each time you play.",
 				L"Fetches a new version on startup and applies it.",
+				L"For building the patch. Leave this off to play.",
 			};
-			for (int i = 0; i < 4; ++i)
+			for (int i = 0; i < 5; ++i)
 			{
 				drawText(dc, optionLabels[i], ui.fontBody, theme::text,
 					ui.box.optionLabels[i]);
@@ -2876,7 +3073,7 @@ namespace
 				L"Camo challenges (gold, diamond, dark matter)",
 				L"Everything else marked as unlocked",
 				L"Music tracks",
-				L"Calling cards and backgrounds",
+				L"Black market cosmetics (cards, icons, paintshop)",
 				L"Campaign missions, accolades and collectibles",
 				L"Random career stats (kills, wins, time played)",
 			};
@@ -3003,6 +3200,29 @@ namespace
 				kZmMapStats[ui.mapStatSelected] +
 				L" — written while you play, like any other stat.",
 				ui.fontSub, theme::textFaint, ui.box.mapHint,
+				DT_LEFT | DT_TOP | DT_WORDBREAK);
+		}
+		else if (ui.tab == Tab::Factory)
+		{
+			drawText(dc, L"Spins the zombies Gobblegum factory for you. Every spin is a real "
+				L"purchase: it spends your Liquid Divinium, and the gums stay on your account.",
+				ui.fontSub, theme::textMuted, ui.box.factoryIntro,
+				DT_LEFT | DT_TOP | DT_WORDBREAK);
+
+			const wchar_t* steps[3] = {
+				L"1   In game, open the factory and spin it once by hand.",
+				L"2   Type how many more spins you want, then press Spin.",
+				L"3   It stops on its own when the divinium runs out. Stop ends it sooner.",
+			};
+			for (int i = 0; i < 3; ++i)
+			{
+				drawText(dc, steps[i], ui.fontBody, theme::text, ui.box.factorySteps[i]);
+			}
+
+			drawText(dc, L"Spins", ui.fontLabel, theme::textMuted, ui.box.spinsLabel);
+			drawText(dc, L"1 to 1000. The patch repeats the last spin it saw in this game "
+				L"session, a quarter second apart, and reports each step under Activity.",
+				ui.fontSub, theme::textFaint, ui.box.spinsHint,
 				DT_LEFT | DT_TOP | DT_WORDBREAK);
 		}
 
@@ -3510,6 +3730,65 @@ namespace
 				ui.lastTriedPid = 0;
 			}
 
+			if (ui.patch.gate.ready())
+			{
+				if (ui.gateReadyTicks < 1000)
+				{
+					++ui.gateReadyTicks;
+				}
+			}
+			else
+			{
+				ui.gateReadyTicks = 0;
+			}
+
+			// Auto hot-reload: a patch is already live, autoreload is set, and
+			// a fresh build has just been written to the DLL we inject from.
+			// Swap it in without a restart. The stamp is rebased before the
+			// attempt so a build that crashes or fails to load does not spin
+			// here retrying the same bytes - if the swap leaves the game
+			// unpatched, the first-injection block above puts it back instead.
+			if (ui.autoReload && !ui.injecting &&
+				ui.patch.state == inject::State::PatchLoaded)
+			{
+				const std::uint64_t stamp = util::fileStamp(ui.patchDll);
+				if (stamp == 0 || stamp == ui.patchDllStamp)
+				{
+					ui.patchDllPending = 0;
+					ui.patchDllStableTicks = 0;
+				}
+				else if (stamp != ui.patchDllPending)
+				{
+					// First tick that has seen this build. A compiler or
+					// linker may still be writing it, and mapping a partly
+					// written image would be fatal, so note it and wait for
+					// the stamp to stop moving.
+					ui.patchDllPending = stamp;
+					ui.patchDllStableTicks = 1;
+				}
+				else if (++ui.patchDllStableTicks >= 3)
+				{
+					// Settled for about a second and a half. Swap only once the
+					// gate has also been open for a few seconds: open means a
+					// supported build, the window up, a lobby present and the
+					// frontend running, which measurement shows is true at the
+					// menu and false in a match - so this keeps swaps out of
+					// live matches, where a failure would take everyone else
+					// in the lobby down too. Requiring it to hold for several
+					// ticks also keeps the swap off the moment the player
+					// lands back on the menu, when the lobby is being remade.
+					// Until then the change just waits here.
+					if (ui.gateReadyTicks >= 6)
+					{
+						ui.patchDllStamp = stamp;
+						ui.patchDllPending = 0;
+						ui.patchDllStableTicks = 0;
+						startInjection(true);
+						repaint = true;
+					}
+				}
+			}
+
 			// A stat beats reading the whole file twice a second.
 			const std::uint64_t logStamp = util::fileStamp(ui.unlockLogPath);
 			const bool logChanged = logStamp != ui.unlockLogStamp;
@@ -3664,6 +3943,8 @@ namespace
 		ui.levelField = createField(kEditLevel, ES_NUMBER, 4);
 		ui.prestigeField = createField(kEditPrestige, ES_NUMBER, 3);
 		ui.vialsField = createField(kEditVials, ES_NUMBER, 3);
+		ui.spinsField = createField(kEditSpins, ES_NUMBER, 4);
+		SetWindowTextW(ui.spinsField, L"10");
 
 		layout();
 		SetTimer(ui.window, 1, 500, nullptr);
@@ -3751,6 +4032,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 	}
 
 	ui.patchDll = inject::findPatchDll();
+	ui.patchDllStamp = util::fileStamp(ui.patchDll);
 
 	if (!ui.config.load(cfg::findConfig(explicitPath)))
 	{

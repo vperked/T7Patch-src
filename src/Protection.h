@@ -42,6 +42,21 @@ public:
 	static bool IsFriendsOnly;
 	static bool IsAutoInstallModsEnabled;
 
+	// Resolves the game functions this class calls through. Every one of them
+	// is a static that starts as nullptr in a freshly loaded module, and the
+	// hooks dereference some of them (hkCL_GetConfigString uses I_stricmp on
+	// its very first line), so this MUST run before any hook goes live or a
+	// game thread can call through a null pointer. install() calls it too;
+	// it only assigns constants, so calling it twice is harmless.
+	static void bind_game_functions();
+	// Reads t7patch.conf and applies ONLY the network password, which the
+	// hooks XOR into every packet checksum from their first call and which
+	// starts at zero in a freshly loaded module. Deliberately not the whole
+	// settings load: applying all of it this early also runs SetPlayerName,
+	// which writes into the game's own name buffers, and queues a stats
+	// write - neither is safe before the hooks and the rest of install()
+	// are in place.
+	static void load_network_password_early();
 	static void install();
 	static void uninstall();
 	static void stop_background_tasks();

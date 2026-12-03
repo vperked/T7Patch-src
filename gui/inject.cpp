@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <cwctype>
 
 namespace inject
 {
@@ -195,6 +196,120 @@ namespace inject
 		{
 			const auto slash = path.find_last_of(L"\\/");
 			return slash == std::wstring::npos ? path : path.substr(slash + 1);
+		}
+
+		// ------------------------------------------------------------------
+		// Replacing the patch without restarting the game
+		//
+		// The patch exports Unload(), which puts every hook back. What it
+		// cannot undo is one pointer: UninstallHook() leaves the
+		// KiUserExceptionDispatcher slot pointing at NullExceptionHook, a
+		// function inside the DLL. Free the module and the next exception the
+		// game takes calls freed memory.
+		//
+		// So a reload never frees anything. The old image is told to Unload,
+		// then left mapped and inert - about 1.3 MB of address space - and the
+		// replacement is loaded beside it under a new name, because Windows
+		// hands back the same module for a second LoadLibraryW of the same
+		// path. The new patch's own InstallHook() overwrites that dispatcher
+		// slot on the way in, so the dangling pointer is live only for the
+		// moment between the two.
+		//
+		// Names run T7Patch.dll, T7Patch.reload1.dll, T7Patch.reload2.dll...
+		// and the highest number is the live one; every lower one has already
+		// been unloaded.
+		// ------------------------------------------------------------------
+
+		// The reload number in a module file name, 0 for the first injection's
+		// T7Patch.dll, or -1 when the name is not one of ours.
+		int patchSerial(const std::wstring& moduleName)
+		{
+			std::wstring lower = moduleName;
+			for (wchar_t& c : lower)
+			{
+				c = static_cast<wchar_t>(towlower(c));
+			}
+			constexpr std::size_t headLen = 7;   // "t7patch"
+			constexpr std::size_t tailLen = 4;   // ".dll"
+			if (lower.size() < headLen + tailLen ||
+				lower.compare(0, headLen, L"t7patch") != 0 ||
+				lower.compare(lower.size() - tailLen, tailLen, L".dll") != 0)
+			{
+				return -1;
+			}
+			const std::wstring middle =
+				lower.substr(headLen, lower.size() - headLen - tailLen);
+			if (middle.empty())
+			{
+				return 0;
+			}
+			constexpr std::size_t markLen = 7;   // ".reload"
+			if (middle.size() <= markLen || middle.compare(0, markLen, L".reload") != 0)
+			{
+				return -1;
+			}
+			int serial = 0;
+			for (std::size_t i = markLen; i < middle.size(); ++i)
+			{
+				if (!iswdigit(middle[i]) || serial > 100000)
+				{
+					return -1;
+				}
+				serial = serial * 10 + (middle[i] - L'0');
+			}
+			return serial;
+		}
+
+		struct LivePatch
+		{
+			HMODULE base = nullptr;
+			std::wstring path;
+			std::wstring name;
+			int serial = -1;   // -1: no patch of ours is loaded
+		};
+
+		// The patch image the game is actually running, whatever it is called.
+		LivePatch findLivePatch(DWORD pid)
+		{
+			LivePatch best;
+			const HANDLE snapshot = CreateToolhelp32Snapshot(
+				TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+			if (snapshot == INVALID_HANDLE_VALUE)
+			{
+				return best;
+			}
+
+			MODULEENTRY32W entry{};
+			entry.dwSize = sizeof(entry);
+			if (Module32FirstW(snapshot, &entry))
+			{
+				do
+				{
+					if (const int serial = patchSerial(entry.szModule); serial > best.serial)
+					{
+						best.base = entry.hModule;
+						best.path = entry.szExePath;
+						best.name = entry.szModule;
+						best.serial = serial;
+					}
+				} while (Module32NextW(snapshot, &entry));
+			}
+			CloseHandle(snapshot);
+			return best;
+		}
+
+		// Where the next replacement is copied to. The game keeps a handle on
+		// every image it has loaded, so each reload needs a name of its own.
+		std::wstring reloadCopyPath(int serial)
+		{
+			wchar_t folder[MAX_PATH]{};
+			const DWORD written = GetTempPathW(MAX_PATH, folder);
+			if (written == 0 || written > MAX_PATH)
+			{
+				return {};
+			}
+			return std::wstring(folder) + L"T7Patch.reload" +
+				std::to_wstring(serial) + L".dll";
 		}
 
 		// The RVA of a named export in a PE64 file read as data (not mapped as
@@ -474,10 +589,14 @@ namespace inject
 
 		const std::wstring name = patchDll.empty() ? kPatchDllName : fileNameOf(patchDll);
 		const RemoteModules modules = findModules(result.pid, name);
-		if (modules.patch)
+		// By serial, not by exact name: after a reload the live image is
+		// T7Patch.reloadN.dll, and matching only T7Patch.dll would report the
+		// patch as gone and make the window refuse everything.
+		const LivePatch live = findLivePatch(result.pid);
+		if (live.base)
 		{
 			result.state = State::PatchLoaded;
-			result.module = modules.patchPath;
+			result.module = live.path;
 		}
 		else
 		{
@@ -490,6 +609,106 @@ namespace inject
 	bool gameIsRunning()
 	{
 		return findGamePid() != 0;
+	}
+
+	// Maps the patch into the game without starting it. A mapped-but-unstarted
+	// module is inert: its DllMain only calls DisableThreadLibraryCalls, and
+	// nothing reaches the game until zbr_run_gamemode_lui is called. That is
+	// what lets a reload do this part while the outgoing patch is still
+	// protecting the game.
+	HMODULE mapModule(HANDLE process, DWORD pid, const std::wstring& absolute,
+		std::wstring& message)
+	{
+		// LoadLibraryW(path) in the game. kernel32 sits at the same address
+		// in every process of the same architecture, so our own pointer
+		// works as the thread entry.
+		const SIZE_T pathBytes = (absolute.size() + 1) * sizeof(wchar_t);
+		void* remotePath = writeRemote(process, absolute.c_str(), pathBytes);
+		if (!remotePath)
+		{
+			message = L"Cannot write into the game process: " + lastErrorText(GetLastError());
+			return nullptr;
+		}
+
+		const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+		void* loadLibrary = kernel32
+			? reinterpret_cast<void*>(GetProcAddress(kernel32, "LoadLibraryW")) : nullptr;
+		if (!loadLibrary)
+		{
+			VirtualFreeEx(process, remotePath, 0, MEM_RELEASE);
+			message = L"Cannot find LoadLibraryW.";
+			return nullptr;
+		}
+
+		const bool loaded = callRemote(process, loadLibrary, remotePath, message);
+		VirtualFreeEx(process, remotePath, 0, MEM_RELEASE);
+		if (!loaded)
+		{
+			return nullptr;
+		}
+
+		// Find where it landed. The loader can take a moment to publish the
+		// module, so give it a few tries.
+		const std::wstring name = fileNameOf(absolute);
+		for (int attempt = 0; attempt < 20; ++attempt)
+		{
+			if (const HMODULE base = findModules(pid, name).patch)
+			{
+				return base;
+			}
+			Sleep(100);
+		}
+
+		message = name + L" did not load in the game (LoadLibraryW refused it; "
+			L"architecture mismatch or a missing dependency).";
+		return nullptr;
+	}
+
+	// Starts a module that mapModule() has already put in the game. Everything
+	// here is a handful of remote calls; the slow parts - the file copy, the
+	// image map, its static initialisers - are already done by this point,
+	// which is what keeps the gap between the old patch letting go and the new
+	// one taking over as short as it can be.
+	bool startModule(HANDLE process, HMODULE remoteBase, const std::wstring& absolute,
+		std::wstring& message)
+	{
+		// Resolve the exports we need, straight from the file on disk.
+		const std::uintptr_t injectorlessRva =
+			exportRvaFromFile(absolute, "EnableInjectorlessInstall");
+		const std::uintptr_t runRva = exportRvaFromFile(absolute, "zbr_run_gamemode_lui");
+
+		if (runRva == 0)
+		{
+			message = fileNameOf(absolute) +
+				L" is loaded but exports no zbr_run_gamemode_lui - "
+				L"is it really T7Patch.dll?";
+			return false;
+		}
+
+		const auto remote = reinterpret_cast<std::uintptr_t>(remoteBase);
+
+		// EnableInjectorlessInstall() first, so the patch reads t7patch.conf
+		// itself instead of waiting to be told the settings.
+		if (injectorlessRva != 0)
+		{
+			std::wstring ignored;
+			callRemote(process, reinterpret_cast<void*>(remote + injectorlessRva),
+				nullptr, ignored);
+		}
+
+		// zbr_run_gamemode_lui("serious_anticrash_2023") starts the patch.
+		void* remoteKey = writeRemote(process, kPatchKey, sizeof(kPatchKey));
+		if (!remoteKey)
+		{
+			message = L"Loaded, but the start key could not be written: " +
+				lastErrorText(GetLastError());
+			return false;
+		}
+
+		const bool started = callRemote(process,
+			reinterpret_cast<void*>(remote + runRva), remoteKey, message);
+		VirtualFreeEx(process, remoteKey, 0, MEM_RELEASE);
+		return started;
 	}
 
 	bool run(const std::wstring& patchDll, std::wstring& message, bool force)
@@ -544,95 +763,212 @@ namespace inject
 
 		const ScopedHandle closer{ process };
 
-		// 1. LoadLibraryW(path) in the game. kernel32 sits at the same address
-		//    in every process of the same architecture, so our own pointer
-		//    works as the thread entry.
-		const std::wstring pathArgument = absolute;
-		const SIZE_T pathBytes = (pathArgument.size() + 1) * sizeof(wchar_t);
-		void* remotePath = writeRemote(process, pathArgument.c_str(), pathBytes);
-		if (!remotePath)
-		{
-			message = L"Cannot write into the game process: " + lastErrorText(GetLastError());
-			return false;
-		}
-
-		const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-		void* loadLibrary = kernel32
-			? reinterpret_cast<void*>(GetProcAddress(kernel32, "LoadLibraryW")) : nullptr;
-		if (!loadLibrary)
-		{
-			VirtualFreeEx(process, remotePath, 0, MEM_RELEASE);
-			message = L"Cannot find LoadLibraryW.";
-			return false;
-		}
-
-		const bool loaded = callRemote(process, loadLibrary, remotePath, message);
-		VirtualFreeEx(process, remotePath, 0, MEM_RELEASE);
-		if (!loaded)
-		{
-			return false;
-		}
-
-		// 2. Find where it landed. The loader can take a moment to publish the
-		//    module, so give it a few tries.
-		HMODULE remoteBase = nullptr;
-		for (int attempt = 0; attempt < 20; ++attempt)
-		{
-			remoteBase = findModules(pid, name).patch;
-			if (remoteBase)
-			{
-				break;
-			}
-			Sleep(100);
-		}
+		const HMODULE remoteBase = mapModule(process, pid, absolute, message);
 		if (!remoteBase)
 		{
-			message = name + L" did not load in the game (LoadLibraryW refused it; "
-				L"architecture mismatch or a missing dependency).";
 			return false;
 		}
 
-		// 3. Resolve the exports we need, straight from the file on disk.
-		const std::uintptr_t injectorlessRva =
-			exportRvaFromFile(absolute, "EnableInjectorlessInstall");
-		const std::uintptr_t runRva = exportRvaFromFile(absolute, "zbr_run_gamemode_lui");
-
-		if (runRva == 0)
-		{
-			message = name + L" is loaded but exports no zbr_run_gamemode_lui - "
-				L"is it really T7Patch.dll?";
-			return false;
-		}
-
-		const auto remote = reinterpret_cast<std::uintptr_t>(remoteBase);
-
-		// 4. EnableInjectorlessInstall() first, so the patch reads t7patch.conf
-		//    itself instead of waiting to be told the settings.
-		if (injectorlessRva != 0)
-		{
-			std::wstring ignored;
-			callRemote(process, reinterpret_cast<void*>(remote + injectorlessRva),
-				nullptr, ignored);
-		}
-
-		// 5. zbr_run_gamemode_lui("serious_anticrash_2023") starts the patch.
-		void* remoteKey = writeRemote(process, kPatchKey, sizeof(kPatchKey));
-		if (!remoteKey)
-		{
-			message = L"Loaded, but the start key could not be written: " +
-				lastErrorText(GetLastError());
-			return false;
-		}
-
-		const bool started = callRemote(process,
-			reinterpret_cast<void*>(remote + runRva), remoteKey, message);
-		VirtualFreeEx(process, remoteKey, 0, MEM_RELEASE);
-		if (!started)
+		if (!startModule(process, remoteBase, absolute, message))
 		{
 			return false;
 		}
 
 		message = L"Patch injected and started in Black Ops III.";
+		return true;
+	}
+
+	// NOT SAFE TO SHIP, NOT WIRED UP. It works most of the time, which is
+	// worse than never working, so it stays off the button.
+	//
+	// Measured against the live game, one swap at a time with a functional
+	// probe and a thread/handle count after each:
+	//   - Unload() alone, nothing after: game lives, patch goes fully inert.
+	//     The teardown is not the killer.
+	//   - One reinstall into a just-unloaded game: lives, patch responds.
+	//     The reinstall is not the killer either.
+	//   - Saving and restoring the KiUserExceptionDispatcher slot (the dllmain
+	//     fix) is real and necessary: without it swaps died around the third;
+	//     with it a run reached twelve clean swaps before the thirteenth died.
+	//   - Across those twelve swaps thread and handle counts never moved, so
+	//     the death is not resource accumulation.
+	//
+	// Those readings all pointed at the teardown, and all of them were a red
+	// herring. Reworking Unload() to hold every thread suspended across the
+	// whole teardown, and to stop freeing the MinHook trampolines, changed
+	// nothing: four clean swaps, dead on the fifth.
+	//
+	// What settled it was the dump that run left behind:
+	//   - ACCESS_VIOLATION, execute of 0x0, rip = 0x0 - a call through a null
+	//     function pointer, not a stale return and not a freed trampoline.
+	//   - rip is 0 and a call pushes its return address, so [rsp] IS the call
+	//     site: T7Patch.reload5.dll+0x55ed, inside the module that had just
+	//     loaded. Rebuilding the same source with -g (which does not move
+	//     code) named it: hooks::functions::hkCL_GetConfigString calling
+	//     Protection::I_stricmp, i.e. src\Hooks.cpp:97.
+	//
+	// The cause was in RunPatching(), not here: Protection's game-function
+	// pointers are statics that start as nullptr, and they were bound in
+	// Protection::install(), which ran AFTER hooks::ApplyHooks() had already
+	// enabled every hook. The game calls CL_GetConfigString constantly, so a
+	// thread entering that window called through null. A fresh module always
+	// starts with those statics null, so every reload reopened it - and a
+	// first injection rolls the same dice once. RunPatching() now calls
+	// Protection::bind_game_functions() before any hook goes live.
+	//
+	// With that fix: 30 consecutive swaps, every one of them with the patch
+	// answering afterwards, threads flat at 75 and handles flat at 1417. At
+	// the old rate (dead on the fifth) surviving 30 would be a ~0.1% outcome,
+	// so the fix is real rather than a lucky run.
+	//
+	// So: the manual Reload-build button calls this, and the autoreload key in
+	// t7patch.conf watches the DLL on disk. autoreload is still kept off by
+	// default and separate from autoinject, because 30 swaps is good evidence
+	// but not a guarantee, and a player who turns autoinject on is not asking
+	// to have the DLL swapped under a running game.
+	//
+	// There is deliberately no cross-call thread freeze spanning the handover:
+	// the teardown is self-contained and the new build's install freezes its own
+	// threads where it needs to, which keeps LoadLibraryW off the loader lock
+	// while anything is suspended, so it cannot deadlock there.
+	bool reload(const std::wstring& patchDll, std::wstring& message)
+	{
+		if (!util::fileExists(patchDll))
+		{
+			message = L"Cannot find " + patchDll;
+			return false;
+		}
+
+		wchar_t absolute[MAX_PATH]{};
+		if (!GetFullPathNameW(patchDll.c_str(), MAX_PATH, absolute, nullptr))
+		{
+			message = L"Cannot resolve " + patchDll;
+			return false;
+		}
+
+		const DWORD pid = findGamePid();
+		if (pid == 0)
+		{
+			message = L"Black Ops III is not running.";
+			return false;
+		}
+
+		const LivePatch live = findLivePatch(pid);
+		if (!live.base)
+		{
+			// Nothing to replace: this is an ordinary first injection, gate
+			// and all.
+			return run(patchDll, message);
+		}
+
+		// A reload ends by starting the new build, which runs the same
+		// RunPatching() a first injection does - the Arxan bypass, MinHook,
+		// the VMT hook, the memory patches, the debug registers. Measured
+		// against a live zombies match: forcing that install while the game is
+		// off the frontend killed the process on the install itself, before a
+		// single swap. So the gate is not being conservative when it refuses
+		// off the frontend; it is load-bearing, and a reload has to respect it
+		// too.
+		//
+		// This replaces the earlier reasoning here, which was that a patch
+		// having been live a moment ago is better proof than the gate's own
+		// reading, and that the gate "would refuse mid-match where a reload is
+		// perfectly safe". That last part is simply untrue.
+		const RemoteModules modules = findModules(pid, fileNameOf(absolute));
+		if (const Gate gate = readGate(pid, modules.game); !gate.ready())
+		{
+			message = L"Not swapping the build now: " + gate.describe() +
+				L". A reload has to install the new patch the same way a fresh "
+				L"injection does, and doing that outside the menu takes the game "
+				L"down. Come back to the main menu and try again.";
+			return false;
+		}
+
+		const HANDLE process = OpenProcess(
+			PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
+			PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
+		if (!process)
+		{
+			message = L"Cannot open the game process: " + lastErrorText(GetLastError()) +
+				L". Try running this window as administrator.";
+			return false;
+		}
+		const ScopedHandle closer{ process };
+
+		// 1. Everything that can fail, and everything slow, happens first -
+		//    while the outgoing patch is still hooked and still protecting the
+		//    game. Only once the replacement is sitting in the process ready to
+		//    start do we let go of the old one. The order matters: between the
+		//    unload and the start nothing is hooked, so the game is unprotected
+		//    and running on its own, and every millisecond spent there is a
+		//    millisecond of exposure. Copying 1.4MB from disk and mapping an
+		//    image used to be inside that gap; now only the remote calls are.
+
+		// From the file that module was loaded from, not the new build: the two
+		// can disagree about where Unload sits. Checked before anything is
+		// touched, so an unreplaceable build costs nothing.
+		const std::uintptr_t unloadRva = exportRvaFromFile(live.path, "Unload");
+		if (unloadRva == 0)
+		{
+			message = live.name + L" exports no Unload - that build cannot be "
+				L"replaced without restarting the game.";
+			return false;
+		}
+
+		// Copy the new build to a name of its own. A name still held by an
+		// image the game has mapped cannot be written, so take the next one
+		// that is free.
+		std::wstring copy;
+		for (int serial = live.serial + 1; serial <= live.serial + 20; ++serial)
+		{
+			const std::wstring candidate = reloadCopyPath(serial);
+			if (!candidate.empty() && CopyFileW(absolute, candidate.c_str(), FALSE))
+			{
+				copy = candidate;
+				break;
+			}
+		}
+		if (copy.empty())
+		{
+			message = L"The new build could not be copied anywhere free: " +
+				lastErrorText(GetLastError()) +
+				L". The running patch was left alone.";
+			return false;
+		}
+
+		// 2. Map it, still before the unload. A mapped module does nothing
+		//    until it is started, so the game now holds both images with only
+		//    the old one hooked.
+		const HMODULE incoming = mapModule(process, pid, copy, message);
+		if (!incoming)
+		{
+			message = L"The new build would not load (" + message +
+				L") - the running patch was left alone.";
+			return false;
+		}
+
+		// 3. Hand over: the old patch puts the game back as it found it, then
+		//    the already-mapped replacement starts. The gate was already
+		//    checked above, so by here the game is known to be on the
+		//    frontend, which is the only state the install path survives.
+		std::wstring why;
+		if (!callRemote(process, reinterpret_cast<void*>(
+			reinterpret_cast<std::uintptr_t>(live.base) + unloadRva), nullptr, why))
+		{
+			message = L"The running patch would not unload (" + why +
+				L") - the game was left as it was.";
+			return false;
+		}
+
+		if (!startModule(process, incoming, copy, message))
+		{
+			message = L"The old patch was unloaded but the new one did not start: " +
+				message + L" The game is unpatched - inject again.";
+			return false;
+		}
+
+		message = L"Patch reloaded from " + fileNameOf(absolute) +
+			L" - no restart needed.";
 		return true;
 	}
 

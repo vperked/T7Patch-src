@@ -746,11 +746,32 @@ namespace hooks {
 
 	// Replaces the demonware lobby vtable with a copy whose instant-message
 	// handler (slot 24) drops everything.
+	// Where the live lobby object keeps its vtable pointer, or nullptr if there
+	// is no lobby object right now. Derived fresh every time rather than
+	// trusted from last time: the object is destroyed and remade as the player
+	// moves between the menu and a match.
+	uintptr_t** liveLobbyVTableSlot()
+	{
+		const auto object = *(uintptr_t*)DW_LOBBY;
+		if (!object)
+			return nullptr;
+		return *(uintptr_t***)(object + 1384);
+	}
+
 	void ApplyVMTHooks()
 	{
-		const auto ptr = *(uintptr_t*)DW_LOBBY;
-		g_lobbyVTableSlot = *(uintptr_t***)(ptr + 1384);
+		// Was an unguarded double dereference. Injecting or reloading while no
+		// lobby object exists read through null.
+		g_lobbyVTableSlot = liveLobbyVTableSlot();
+		if (!g_lobbyVTableSlot)
+			return;
+
 		g_originalLobbyVTable = *g_lobbyVTableSlot;
+		if (!g_originalLobbyVTable)
+		{
+			g_lobbyVTableSlot = nullptr;
+			return;
+		}
 
 		std::copy_n(g_originalLobbyVTable, LobbyVTableSize, g_lobbyVTableCopy);
 		g_lobbyVTableCopy[InstantMessageSlot] = (uintptr_t)functions::Global_InstantMessage;
@@ -837,7 +858,26 @@ namespace hooks {
 
 		if (g_lobbyVTableSlot && g_originalLobbyVTable)
 		{
-			*g_lobbyVTableSlot = g_originalLobbyVTable;
+			// Put the original back only if the slot still holds OUR copy.
+			// If the lobby object was freed and its memory reused, whatever
+			// lives there now is almost certainly not our table pointer, so
+			// this declines and the stale write - the actual hazard - does not
+			// happen.
+			//
+			// Note what this does NOT do: re-walk *(DW_LOBBY)+1384 to find the
+			// live slot and compare addresses. A guard that did exactly that
+			// was measured twice and lost both times (out24 unguarded, 25 of
+			// 25 swaps; out26 = out24 + that guard, dead on swap 7). The
+			// difference is the extra read: re-walking the game's pointer
+			// chain during teardown dereferences DW_LOBBY and an offset off
+			// it, and a non-null-but-stale pointer there faults - a read the
+			// original code never performed. This version reads only
+			// *g_lobbyVTableSlot, the very address it is about to write, so it
+			// cannot fault anywhere the unconditional store would not have.
+			if (*g_lobbyVTableSlot == g_lobbyVTableCopy)
+			{
+				*g_lobbyVTableSlot = g_originalLobbyVTable;
+			}
 			g_lobbyVTableSlot = nullptr;
 			g_originalLobbyVTable = nullptr;
 		}

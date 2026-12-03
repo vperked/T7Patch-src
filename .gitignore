@@ -21,3 +21,27 @@ tools/stats/t7scan.exe
 tools/stats/__pycache__/
 tools/stats/dumps_zm/
 *.bin
+
+# MSVC intermediates and debug info, wherever a build lands them. /build/
+# and /dist/ above cover build.ps1 and the usual Visual Studio output; these
+# catch a build configured somewhere else in the tree.
+*.pdb
+*.obj
+*.exe
+*.lib
+*.exp
+*.ilk
+*.idb
+*.res
+*.tlog
+*.log
+/out/
+/Debug/
+/Release/
+
+# Editor and OS droppings
+.vscode/
+*.swp
+*~
+Thumbs.db
+desktop.ini

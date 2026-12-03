@@ -70,6 +70,13 @@ namespace inject
 	// what happened.
 	bool run(const std::wstring& patchDll, std::wstring& message, bool force = false);
 
+	// Replaces a patch already running in the game: unloads it, then loads
+	// `patchDll` in its place, without restarting Black Ops III. The old image
+	// stays mapped and inert on purpose - see the comment in inject.cpp - so
+	// each reload costs about 1.3 MB of the game's address space. Falls back to
+	// run() when no patch is loaded yet.
+	bool reload(const std::wstring& patchDll, std::wstring& message);
+
 	// Starts the game through Steam (it has to come up under Steam for the
 	// Demonware login to work). Returns false if Steam could not be asked.
 	bool launchGame(std::wstring& message);

@@ -520,6 +520,9 @@ namespace
 		bool unlock_pro = true;
 		bool unlock_bits = true;
 		bool unlock_music = true;
+		// The calling cards, emblem icons and paintshop layers: ownership
+		// flags like the ones above, so they come on with them.
+		bool unlock_blackmarket = true;
 		// Off by default: both reach far more of the tree than the categories
 		// above, and neither is part of what "unlock the items" has always meant.
 		bool unlock_camos = false;
@@ -528,7 +531,12 @@ namespace
 		int unlock_level = UNLOCK_WEAPON_LEVEL;
 		bool unlock_upload = true;
 		int gumspin = 0;
-		int gumspin_interval = 250;
+		// Clamped to loot_spin's floor anyway; writing the real one into the
+		// file keeps it from describing a pace the patch will not use.
+		int gumspin_interval = 1500;
+		// Any new value starts the run again, even with the same count: the
+		// settings window's Spin button writes a fresh one each press.
+		std::string gumspin_request;
 		bool statsdump = false;
 		// Which session mode's stats tree the stats writer and dump work on:
 		// auto, mp, zm or cp (see stats_ddl::Tree).
@@ -584,11 +592,13 @@ namespace
 				outfile << "unlock_music=" << (unlock_music ? 1 : 0) << '\n';
 				outfile << "unlock_camos=" << (unlock_camos ? 1 : 0) << '\n';
 				outfile << "unlock_missions=" << (unlock_missions ? 1 : 0) << '\n';
+				outfile << "unlock_blackmarket=" << (unlock_blackmarket ? 1 : 0) << '\n';
 				outfile << "unlock_custom=" << unlock_custom << '\n';
 				outfile << "unlock_level=" << unlock_level << '\n';
 				outfile << "unlock_upload=" << (unlock_upload ? 1 : 0) << '\n';
 				outfile << "gumspin=" << gumspin << '\n';
 				outfile << "gumspin_interval=" << gumspin_interval << '\n';
+				outfile << "gumspin_request=" << gumspin_request << '\n';
 				outfile << "statsdump=" << (statsdump ? 1 : 0) << '\n';
 				outfile << "statsmode=" << statsmode << '\n';
 				outfile << "networkpassword=" << networkpassword << '\n';
@@ -665,6 +675,9 @@ namespace
 				case FNV32("unlock_missions"):
 					unlock_missions = parse_flag(value) == 1;
 					break;
+				case FNV32("unlock_blackmarket"):
+					unlock_blackmarket = parse_flag(value) == 1;
+					break;
 				case FNV32("unlock_custom"):
 					unlock_custom = value;
 					break;
@@ -679,6 +692,9 @@ namespace
 					break;
 				case FNV32("gumspin_interval"):
 					gumspin_interval = parse_flag(value);
+					break;
+				case FNV32("gumspin_request"):
+					gumspin_request = std::string(trim(value));
 					break;
 				case FNV32("statsdump"):
 					statsdump = parse_flag(value) == 1;
@@ -761,23 +777,43 @@ namespace
 		// A non-zero count starts a run; the patch stops by itself when a
 		// spend is refused. The config is re-applied on every edit of the file
 		// (the settings window saves it for any switch), so a run starts only
-		// when the count or interval actually changed: otherwise an unrelated
-		// edit would spend divinium again. To repeat a run with the same
-		// numbers, set gumspin to 0 and back.
+		// when the count, the interval or gumspin_request changed: otherwise an
+		// unrelated edit would spend divinium again. The settings window's Spin
+		// button writes a new gumspin_request each press, so pressing it twice
+		// with the same count spins twice.
+		//
+		// A request counts as handled even when it is refused (nothing captured
+		// yet): retrying it on the next unrelated edit would spend divinium the
+		// user is no longer expecting to spend.
 		static int lastGumspin = 0;
 		static int lastGumspinInterval = 0;
-		if (user_config.gumspin > 0)
+		static std::string lastGumspinRequest;
+		//
+		// These start over every time the DLL is loaded, so the first read of
+		// the file is not an edge - it is just whatever the file already held,
+		// written for some earlier session. Acting on it would make a fresh
+		// injection, or a reload, spend divinium nobody asked it to spend. So
+		// the first read is adopted and not acted on; only a change this
+		// instance actually sees starts a run.
+		static bool gumspinSeen = false;
+		const bool firstRead = !gumspinSeen;
+		gumspinSeen = true;
+		if (firstRead)
+		{
+			lastGumspin = user_config.gumspin;
+			lastGumspinInterval = user_config.gumspin_interval;
+			lastGumspinRequest = user_config.gumspin_request;
+		}
+		else if (user_config.gumspin > 0)
 		{
 			if (user_config.gumspin != lastGumspin ||
-				user_config.gumspin_interval != lastGumspinInterval)
+				user_config.gumspin_interval != lastGumspinInterval ||
+				user_config.gumspin_request != lastGumspinRequest)
 			{
-				// Remembered only once a run really started, so asking before
-				// any spin was captured is retried on the next edit.
-				if (loot_spin::RequestSpins(user_config.gumspin, user_config.gumspin_interval))
-				{
-					lastGumspin = user_config.gumspin;
-					lastGumspinInterval = user_config.gumspin_interval;
-				}
+				lastGumspin = user_config.gumspin;
+				lastGumspinInterval = user_config.gumspin_interval;
+				lastGumspinRequest = user_config.gumspin_request;
+				loot_spin::RequestSpins(user_config.gumspin, user_config.gumspin_interval);
 			}
 		}
 		else
@@ -788,6 +824,7 @@ namespace
 			}
 			lastGumspin = 0;
 			lastGumspinInterval = 0;
+			lastGumspinRequest = user_config.gumspin_request;
 		}
 
 		// Which session mode's stats tree the stats writer and dump work on.
@@ -810,6 +847,7 @@ namespace
 		selection.music = user_config.unlock_music;
 		selection.camos = user_config.unlock_camos;
 		selection.missions = user_config.unlock_missions;
+		selection.blackmarket = user_config.unlock_blackmarket;
 		selection.custom = user_config.unlock_custom;
 		selection.weaponLevel = user_config.unlock_level;
 		selection.upload = user_config.unlock_upload;
@@ -870,6 +908,11 @@ namespace
 		return 0;
 	}
 
+	// Guards the early password read only, so it happens once per module even
+	// if RunPatching() is entered twice. install()'s own full settings load is
+	// not gated by this - it always runs.
+	std::atomic<bool> settings_loaded{ false };
+
 	void load_settings_initial()
 	{
 		const std::lock_guard<std::mutex> lock(config_mutex);
@@ -883,6 +926,32 @@ namespace
 		}
 		apply_settings();
 	}
+}
+
+// The hooks XOR the network password into every packet checksum (see
+// Sys_ChecksumCopy in Hooks.cpp) and read it on their very first call, but it
+// is a static that starts at zero in a freshly loaded module. Leaving it until
+// install() meant the hooks were live and checksumming with a zero password
+// until then - on a reload, a window where this peer disagrees with everyone
+// else still in the match.
+//
+// Only the password. An earlier version ran the whole of apply_settings() here
+// and took a build that survived 30 consecutive hot-swaps down to 10: that path
+// also calls SetPlayerName, which writes into the game's own name buffers at
+// pUserData/pNameBuffer, and queues a stats write, none of which is safe before
+// the hooks and the rest of install() exist. The full load stays where it was,
+// at the end of install().
+void Protection::load_network_password_early()
+{
+	if (settings_loaded.exchange(true))
+		return;
+
+	const std::lock_guard<std::mutex> lock(config_mutex);
+	if (fs_exists(PATCH_CONFIG_LOCATION))
+	{
+		user_config.loadfrom(PATCH_CONFIG_LOCATION);
+	}
+	::SetNetworkPassword(user_config.networkpassword.c_str());
 }
 
 namespace
@@ -982,7 +1051,11 @@ namespace
 	}
 }
 
-void Protection::install()
+// Pulled out of install() and called before the hooks are enabled. These are
+// plain assignments from fixed addresses, so it is cheap and idempotent - but
+// until it has run, every one of these pointers is null, and a hook that fires
+// in the meantime calls through it and ends the process.
+void Protection::bind_game_functions()
 {
 	// Resolve the game functions we call directly (each PTR_<name> is its address).
 #define T7_BIND(name) name = reinterpret_cast<t##name>(PTR_##name)
@@ -1008,8 +1081,18 @@ void Protection::install()
 	T7_BIND(LobbySession_GetClientByClientNum);
 	T7_BIND(Cbuf_AddText);
 #undef T7_BIND
+}
 
-	SetNetworkPassword(0);
+void Protection::install()
+{
+	// Normally already done by RunPatching() before the hooks went live. Kept
+	// here so install() remains correct on its own.
+	bind_game_functions();
+
+	// No SetNetworkPassword(0) here. It was always close to a no-op - a fresh
+	// module's PrivatePassword is already zero - but now that the settings are
+	// loaded before the hooks go live, zeroing it here would throw away the
+	// real password and the reload below would not put it back.
 
 	if (*CustomName)
 	{

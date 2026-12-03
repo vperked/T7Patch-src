@@ -18,16 +18,41 @@ namespace
 	std::atomic<int> g_done{ 0 };
 	std::atomic<unsigned long long> g_nextTick{ 0 };
 
-	constexpr int kMinimumIntervalMs = 100;
+	// The machine is a server transaction, not a local one: the client asks
+	// Demonware, which spends the vials and grants the gum. Replaying it fast
+	// makes the server give up - the game then shows "An error has occurred
+	// running Dr. Monty's Machine" and reconciles (gum or refund) at the next
+	// start. 100 ms was a local-call floor and far below what the round trip
+	// takes, so the floor is now a pace the server has a chance of keeping up
+	// with. A refusal still doubles it from there.
+	constexpr int kMinimumIntervalMs = 1500;
 	constexpr int kMaximumSpins = 1000;
+	// A refused spend is usually the last purchase still being settled, not an
+	// empty account: observed on a live run, every first spin of a run went
+	// through and only the second, 250 ms later, came back refused - while a
+	// spin by hand right afterwards worked. So a refusal slows the run down
+	// and is retried, and only a run of them is read as being out of divinium.
+	constexpr int kMaxConsecutiveRefusals = 4;
+	constexpr int kMaxPaceMs = 8000;
 
-	// Logged on change only, to disk as well as the debugger, so the settings
-	// window can show it.
+	// Consecutive refusals in this run; reset by a spin that goes through.
+	std::atomic<int> g_refusals{ 0 };
+
+	// Logged to disk as well as the debugger, so the settings window can show
+	// it. Progress lines are logged on change; answers to a request (started,
+	// refused, finished, stopped) always are, because the settings window
+	// waits for a new line after each press of Spin and two runs can end with
+	// the same words.
 	t7::StatusReport g_report{ "no spins yet" };
 
 	void setReport(const std::string& text)
 	{
 		g_report.set(text);
+	}
+
+	void announce(const std::string& text)
+	{
+		g_report.announce(text);
 	}
 
 	const char* callName(loot_spin::Call call)
@@ -91,20 +116,25 @@ namespace loot_spin
 		if (count <= 0)
 		{
 			g_remaining.store(0, std::memory_order_release);
-			setReport("spinning stopped");
+			announce("spinning stopped");
 			return true;
 		}
 
 		if (!Last().valid())
 		{
-			setReport("no spin captured yet - spin the factory once by hand first");
+			announce("no spin captured yet - spin the factory once by hand in this "
+				"game session, then press Spin again");
 			return false;
 		}
 
 		g_done.store(0, std::memory_order_release);
+		g_refusals.store(0, std::memory_order_release);
 		g_intervalMs.store(std::max(intervalMs, kMinimumIntervalMs), std::memory_order_release);
-		g_remaining.store(std::min(count, kMaximumSpins), std::memory_order_release);
+		const int queued = std::min(count, kMaximumSpins);
+		g_remaining.store(queued, std::memory_order_release);
 		g_nextTick.store(0, std::memory_order_release);
+		announce("spinning: " + std::to_string(queued) +
+			(queued == 1 ? " spin queued" : " spins queued"));
 		return true;
 	}
 
@@ -120,30 +150,88 @@ namespace loot_spin
 		{
 			return;
 		}
+
+		// After replay(), not before: the wait a refusal asks for would be
+		// overwritten by the ordinary one on the way out.
+		const Capture capture = Last();
+		const bool ok = replay(capture);
+		char message[256]{};
+
+		if (!ok)
+		{
+			// The spin did not happen, so it is not counted. The pace is
+			// raised for the rest of the run rather than only for this retry:
+			// dropping straight back to a rate that was just refused would
+			// earn a refusal every other spin.
+			const int refusals = g_refusals.fetch_add(1, std::memory_order_acq_rel) + 1;
+			const int done = g_done.load(std::memory_order_acquire);
+			// The wait this refusal followed, kept for the report: once the
+			// pace is at the ceiling, half of it is no longer what was waited.
+			const int waited = g_intervalMs.load(std::memory_order_acquire);
+			const int pace = std::min(waited * 2, kMaxPaceMs);
+			g_intervalMs.store(pace, std::memory_order_release);
+
+			if (refusals >= kMaxConsecutiveRefusals)
+			{
+				g_remaining.store(0, std::memory_order_release);
+				g_refusals.store(0, std::memory_order_release);
+				snprintf(message, sizeof(message),
+					"spinning stopped after %d: the game refused %d spends in a row, "
+					"the last %d ms apart - out of liquid divinium?",
+					done, refusals, waited);
+				// Always logged: the settings window waits for a line after
+				// each press, and two runs can end the same way.
+				announce(message);
+				return;
+			}
+
+			g_nextTick.store(now + static_cast<unsigned long long>(pace),
+				std::memory_order_release);
+			snprintf(message, sizeof(message),
+				"spinning: %d done, the last spin is still settling - waiting %d ms",
+				done, pace);
+			setReport(message);
+			return;
+		}
+
+		g_refusals.store(0, std::memory_order_release);
+		const int done = g_done.fetch_add(1, std::memory_order_acq_rel) + 1;
+		const int left = g_remaining.fetch_sub(1, std::memory_order_acq_rel) - 1;
 		g_nextTick.store(now + static_cast<unsigned long long>(
 			g_intervalMs.load(std::memory_order_acquire)), std::memory_order_release);
 
-		const bool ok = replay(Last());
-		const int done = g_done.fetch_add(1, std::memory_order_acq_rel) + 1;
-		const int left = g_remaining.fetch_sub(1, std::memory_order_acq_rel) - 1;
-
-		char message[192]{};
-		if (!ok)
+		if (left <= 0)
 		{
-			g_remaining.store(0, std::memory_order_release);
-			snprintf(message, sizeof(message),
-				"spinning stopped after %d: the game refused the spend "
-				"(out of liquid divinium?)", done - 1);
-		}
-		else if (left <= 0)
-		{
-			snprintf(message, sizeof(message), "spun %d times", done);
+			// What was *asked for*, not what was granted. The call returning
+			// true only means the client accepted the request; Demonware
+			// spends the vials and grants the gum separately, and a run that
+			// outpaces it ends in the game's own "error running Dr. Monty's
+			// Machine", which reconciles at the next start. Nothing on this
+			// side can see the item: it comes back through the factory menu a
+			// queued replay never opens, and neither the gums nor the vial
+			// balance are in the stats tree.
+			char cost[128]{};
+			if (capture.call == Call::SpendVials)
+			{
+				snprintf(cost, sizeof(cost),
+					" - asked to spend %d liquid divinium; the server grants the gums",
+					done * capture.firstArg);
+			}
+			else if (capture.call == Call::BuyCrate)
+			{
+				snprintf(cost, sizeof(cost),
+					" - asked for %d supply drop%s; the server grants the loot",
+					done, done == 1 ? "" : "s");
+			}
+			snprintf(message, sizeof(message), done == 1
+				? "spun %d time%s" : "spun %d times%s", done, cost);
+			announce(message);
 		}
 		else
 		{
 			snprintf(message, sizeof(message), "spinning: %d done, %d to go", done, left);
+			setReport(message);
 		}
-		setReport(message);
 	}
 
 	std::string LastReport()

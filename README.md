@@ -96,15 +96,24 @@ nothing the patch writes reaches it. What the stats tree does have is
 still owes your account rather than vials you hold. Typing a number and pressing
 **Apply** writes that, switches the stats target to the zombies tree and asks
 for a profile write. The server may honour it, ignore it, or clear it at the
-next sync — check the factory in game. If you want gobblegums for certain, set
-`gumspin` in `t7patch.conf` instead: it replays a factory spin you have already
-made, which spends divinium you really have and leaves you really holding the
-gum. A run starts when `gumspin` or `gumspin_interval` changes, not on every
-edit of the file; to repeat a run with the same numbers, set `gumspin=0` and
-back.
+next sync — check the factory in game. If you want gobblegums for certain, use
+the **Factory** tab instead.
 
 Writing to your profile needs the patch running, because the patch is the part
 that does the writing. The Activity box shows what the patch reported back.
+
+### Factory
+
+Spins the zombies Gobblegum factory for you. Spin it once by hand in game, then
+type how many more spins you want and press **Spin**; the patch repeats that
+exact spin, a quarter second apart, and stops by itself when the game refuses
+one (out of Liquid Divinium). **Stop** ends a run early. Every spin is a real
+purchase: it spends divinium you really have and leaves you really holding the
+gum.
+
+Under the hood this sets `gumspin` (the count) and `gumspin_request` (a fresh
+value per press, so the same count can run twice) in `t7patch.conf`.
+`gumspin_interval` sets the gap in milliseconds; 100 is the minimum.
 
 ### Stats
 

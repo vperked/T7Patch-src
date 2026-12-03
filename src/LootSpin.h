@@ -52,6 +52,12 @@ namespace loot_spin
 
 	// Queues `count` replays of the captured spin, `intervalMs` apart. Safe
 	// from any thread; a count of 0 cancels a run in progress.
+	//
+	// `intervalMs` is where the run starts, not where it stays: the game
+	// refuses a spend while the one before it is still settling, so a refusal
+	// doubles the pace and retries rather than ending the run. Only several
+	// refusals in a row end it, which is what being out of divinium looks
+	// like.
 	bool RequestSpins(int count, int intervalMs);
 
 	// Performs queued spins. Must be called on a game thread.

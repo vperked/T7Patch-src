@@ -361,7 +361,17 @@ namespace
 	constexpr std::size_t HOOK_SIZE_WINE = 0x1B;
 	std::uintptr_t g_dispatcherPointerSlot = 0;
 	std::array<std::uint8_t, HOOK_SIZE_WINE> g_wineOriginalBytes{};
+	// What the slot held before we took it (ntdll's own handler), and what
+	// we put there. Uninstalling restores the first, and only while the
+	// second is still in place: if something else has taken the slot since,
+	// it owns it now and writing over it would break that instead.
+	void* g_dispatcherOriginal = nullptr;
+	void* g_dispatcherInstalled = nullptr;
 
+	// Only reached if the slot was taken without the original being
+	// recorded, which InstallHook does not allow. Kept as a last resort:
+	// swallowing exceptions is survivable for a process on its way out, and
+	// was what uninstalling always did before the original was saved.
 	void NullExceptionHook(PEXCEPTION_RECORD, PCONTEXT) {}
 
 	std::uintptr_t GetKiUserExceptionDispatcher()
@@ -399,6 +409,11 @@ namespace
 		{
 			const auto distance = *reinterpret_cast<const std::int32_t*>(dispatcher + 4);
 			g_dispatcherPointerSlot = dispatcher + 8 + distance;
+			// Before overwriting it: without this the slot cannot be put back,
+			// and uninstalling has to leave a handler that does nothing - which
+			// is no handler at all for a game that relies on this one.
+			g_dispatcherOriginal = *reinterpret_cast<void**>(g_dispatcherPointerSlot);
+			g_dispatcherInstalled = reinterpret_cast<void*>(func);
 			t7::patch_value(g_dispatcherPointerSlot, reinterpret_cast<void*>(func));
 		}
 		else if (signature == KiUserExceptionDispatcher_Wine)
@@ -423,7 +438,23 @@ namespace
 		const auto signature = *reinterpret_cast<const std::uint32_t*>(dispatcher);
 		if (signature == KiUserExceptionDispatcher_Win10 && g_dispatcherPointerSlot)
 		{
-			t7::patch_value(g_dispatcherPointerSlot, reinterpret_cast<void*>(&NullExceptionHook));
+			void* const current = *reinterpret_cast<void**>(g_dispatcherPointerSlot);
+			if (current != g_dispatcherInstalled)
+			{
+				// Someone else owns the slot now - leave it alone.
+			}
+			else if (g_dispatcherOriginal)
+			{
+				t7::patch_value(g_dispatcherPointerSlot, g_dispatcherOriginal);
+			}
+			else
+			{
+				t7::patch_value(g_dispatcherPointerSlot,
+					reinterpret_cast<void*>(&NullExceptionHook));
+			}
+			g_dispatcherPointerSlot = 0;
+			g_dispatcherOriginal = nullptr;
+			g_dispatcherInstalled = nullptr;
 		}
 		else if (signature == KiUserExceptionDispatcher_Wine)
 		{
@@ -497,6 +528,23 @@ static void RunPatching()
 		t7::copy_string(Protection::CustomName, "Unknown Soldier");
 	}
 
+	// Before anything can route a game thread into our code. The hooks call
+	// through Protection's game-function pointers - hkCL_GetConfigString uses
+	// Protection::I_stricmp on its first line - and those are statics that
+	// start as nullptr in every freshly loaded module. Binding them after
+	// ApplyHooks() left a window in which the game, which calls
+	// CL_GetConfigString constantly, could enter the hook and call through
+	// null: an "execute of 0x0" that ends the process. It is a tiny window, so
+	// a first injection usually got away with it, but a reload rolls the dice
+	// again with a fresh set of null statics, which is what killed roughly one
+	// hot-swap in five.
+	Protection::bind_game_functions();
+	// Same reason, for state rather than code: the hooks read the network
+	// password on their first call and it is XORed into every packet checksum,
+	// so a module that is hooked before its settings are loaded answers with a
+	// zero password that no other peer agrees with.
+	Protection::load_network_password_early();
+
 	hooks::ApplyVMTHooks();
 	hooks::ApplyHooks();
 	hooks::ApplyMemoryPatches();
@@ -523,13 +571,22 @@ EXPORT void Unload()
 	if (!g_patched)
 		return;
 
-	// Stop our own worker first: it must not be frozen mid-write below.
+	// Stop our own worker first: it must not be frozen mid-write below, and
+	// it is this module's own thread, not a game thread, so it has to be
+	// joined rather than suspended.
 	Protection::stop_background_tasks();
 
-	// Take the function hooks out while every thread is still running so
-	// MinHook can move any instruction pointers out of its trampolines.
-	hooks::DestroyHooks();
-
+	// Freeze every other thread for the WHOLE teardown, not just one step of
+	// it. The earlier version suspended threads only around the debug-register
+	// clear and resumed them before the rest ran, which left the game's own
+	// threads running through DestroyHooks(), Protection::uninstall() and the
+	// dispatcher restore - the window that killed roughly one swap in a dozen.
+	// Here they stay suspended from before the first byte is touched until
+	// after the last one is restored.
+	//
+	// Clearing Dr7 while suspended removes the hardware breakpoints Protection
+	// set on each thread, so none of them can trip a debug exception into a
+	// handler we are about to tear down.
 	ForEachOtherThread([](HANDLE thread)
 	{
 		SuspendThread(thread);
@@ -542,13 +599,26 @@ EXPORT void Unload()
 		}
 	});
 
+	// Take the function hooks out. MinHook moves any instruction pointer that
+	// is sitting inside a trampoline back onto the real function; it freezes
+	// threads itself to do so, which just bumps the suspend count of ones we
+	// have already frozen - they stay frozen.
+	hooks::DestroyHooks();
+
 	Protection::uninstall();
 	is_unhooking = true;
 	UninstallHook();
 
 	ForEachOtherThread([](HANDLE thread) { ResumeThread(thread); });
 
-	MH_Uninitialize();
+	// Deliberately NOT MH_Uninitialize(). DestroyHooks() relocates live
+	// instruction pointers out of the trampolines, but it cannot rewrite
+	// return addresses already on a game thread's stack. A disabled trampoline
+	// still holds valid relay code, so such a return stays harmless as long as
+	// the memory remains mapped; MH_Uninitialize() frees it and turns every
+	// one of those stale return addresses into a landmine - the quiet exits
+	// with no crash log fit exactly that. Leaking one small MinHook block per
+	// unload mirrors the never-FreeLibrary design and is bounded and benign.
 	g_patched = false;
 }
 

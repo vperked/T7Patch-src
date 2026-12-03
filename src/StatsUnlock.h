@@ -35,6 +35,11 @@ namespace stats_unlock
 		// Campaign missions: completed on every difficulty, with the accolades
 		// and collectibles that go with them. Campaign tree only.
 		bool missions = false;
+		// Black market cosmetics the stats tree owns: calling cards, emblem
+		// icons and the paintshop layer count, plus clan tag features. The
+		// supply-drop weapons, taunts and gestures are not here - the server
+		// holds those, so no stats write can grant them.
+		bool blackmarket = false;
 		// Anything else, as `path=value` entries separated by ';' or ',':
 		//
 		//   playerstatslist[641]/statvalue=55 ; itemstats[*]/markedold=0

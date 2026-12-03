@@ -404,6 +404,37 @@ namespace
 			"allmapsunlocked=1";
 	}
 
+	// Black market cosmetics, as far as the stats tree holds them: the calling
+	// cards (`backgrounds`), the emblem icons the paintshop draws with, the
+	// number of paintshop layers, and the clan tag features. `purchased` is the
+	// flag for something bought with cryptokeys or COD points and `unlocked`
+	// for something earned, and the menus check them separately, so both go on.
+	//
+	// What is NOT here: the supply-drop weapons, taunts, gestures and
+	// personalization packs. Those are not in this schema at all - they are
+	// entitlements Demonware holds for the account, and the client only asks
+	// for the list. No stats write can grant one; a spin is the only way, which
+	// is what loot_spin exists for.
+	//
+	// `markedold` is set with them. It is not an unlock - it is the "NEW" badge
+	// - but 1824 cosmetics arriving at once makes the paintshop and calling
+	// card menus unreadable, so they land already seen. `emblemstats/icons[*]/
+	// markedold=0` in the custom list puts the badges back.
+	std::string blackMarketSpec(stats_ddl::Tree)
+	{
+		// Every tree carries the same emblem and clan tag structs, so this does
+		// not vary: the cosmetics are account-wide, not per mode.
+		return
+			"emblemstats/icons[*]/purchased=1;"
+			"emblemstats/icons[*]/unlocked=1;"
+			"emblemstats/icons[*]/markedold=1;"
+			"emblemstats/backgrounds[*]/purchased=1;"
+			"emblemstats/backgrounds[*]/unlocked=1;"
+			"emblemstats/backgrounds[*]/markedold=1;"
+			"emblemstats/layerspurchased=12;"
+			"clantagstats/features[*]/purchased=1";
+	}
+
 	// Proves the API shape before 256 writes go through it. Writes the live
 	// context only.
 	bool verifyRoundTrip(void* context, Cursor& itemArray)
@@ -560,17 +591,20 @@ namespace
 			? applyCustom(target, root, camoSpec(tree), tree) : CustomOutcome{};
 		const CustomOutcome missions = chosen.missions
 			? applyCustom(target, root, missionSpec(tree), tree) : CustomOutcome{};
+		const CustomOutcome blackmarket = chosen.blackmarket
+			? applyCustom(target, root, blackMarketSpec(tree), tree) : CustomOutcome{};
 
 		const CustomOutcome custom = chosen.custom.empty()
 			? CustomOutcome{} : applyCustom(target, root, chosen.custom, tree);
 
 		char message[768]{};
 		// Only mentioned when asked for, so the common line stays readable.
-		char categoryNote[80]{};
-		if (chosen.camos || chosen.missions)
+		char categoryNote[112]{};
+		if (chosen.camos || chosen.missions || chosen.blackmarket)
 		{
-			snprintf(categoryNote, sizeof(categoryNote), ", %d camo, %d mission",
-				camos.writes, missions.writes);
+			snprintf(categoryNote, sizeof(categoryNote),
+				", %d camo, %d mission, %d black market",
+				camos.writes, missions.writes, blackmarket.writes);
 		}
 
 		// Asking for missions outside the campaign tree is the one way to select
@@ -602,7 +636,8 @@ namespace
 			custom.firstBadEntry.c_str(),
 			emptyNote, treeNote);
 		const bool wrote = items > 0 || levels > 0 || pros > 0 || bits > 0 ||
-			camos.writes > 0 || missions.writes > 0 || custom.writes > 0;
+			camos.writes > 0 || missions.writes > 0 || blackmarket.writes > 0 ||
+			custom.writes > 0;
 
 		// Make it stick: without this the tree is only changed in memory and
 		// the next sync from Demonware puts the old values back.
