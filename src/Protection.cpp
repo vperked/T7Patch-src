@@ -1,4 +1,5 @@
 #include "Protection.h"
+#include "ReportLog.h"
 #include "StatsUnlock.h"
 #include "LootSpin.h"
 #include "StatsEditor.h"
@@ -112,11 +113,25 @@ bool Protection::ReadP2PPacket(uintptr_t thisptr, void* pub_dest, unsigned int c
 	{
 	case 101: // cbuf
 	case 109: // cbuf
-	case 102: // join request
+	{
+		static std::atomic<bool> noted{ false };
+		t7::note_first(noted, "network: dropped a console-command Steam P2P packet (always refused; "
+			"first this session)");
 		return false;
+	}
+	case 102: // join request
+	{
+		static std::atomic<bool> noted{ false };
+		t7::note_first(noted, "network: dropped a Steam P2P join request (always refused; "
+			"first this session)");
+		return false;
+	}
 	case 104: // info request
 		if (IsFriendsOnly && (!steam_id_remote || !IsFriendByXUIDUncached(*steam_id_remote)))
 		{
+			static std::atomic<bool> noted{ false };
+			t7::note_first(noted, "network: ignored a Steam P2P info request from a non-friend - "
+				"\"Only friends can join my lobby\" is on (first this session)");
 			return false;
 		}
 		break;
@@ -1668,9 +1683,16 @@ bool Protection::CheckPendingInfoRequests(__int64 XUID, msg_t* _msg)
 	{
 		// A malformed response is swallowed; a well-formed one is handed on.
 		Msg_InfoResponse response{};
-		if (!MSG_InfoResponseSafe(&response, &lobby_msg))
+		if (const int bad = MSG_InfoResponseSafe(&response, &lobby_msg); !bad)
 		{
 			dwInstantHandleLobbyMessage(XUID, 0, (char*)_msg);
+		}
+		else
+		{
+			// Keyed by which check failed, so a legitimate response this parser
+			// misreads shows up as its own line rather than one generic one.
+			t7::note_once("info:" + std::to_string(bad), "network: dropped a malformed info response "
+				"(check " + std::to_string(bad) + " failed; first this session)");
 		}
 		return true;
 	}
@@ -1693,7 +1715,14 @@ bool Protection::CheckPendingInfoRequests(__int64 XUID, msg_t* _msg)
 	}
 
 	// Friends get a response; anyone else is ignored.
-	return !IsFriendByXUIDUncached(XUID);
+	if (IsFriendByXUIDUncached(XUID))
+	{
+		return false;
+	}
+	static std::atomic<bool> noted{ false };
+	t7::note_first(noted, "network: ignored an info request from a non-friend - "
+		"\"Only friends can join my lobby\" is on (first this session)");
+	return true;
 }
 
 int Protection::MSG_InfoResponseSafe(Msg_InfoResponse* infoResponse, LobbyMsg* lm)

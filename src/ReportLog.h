@@ -5,6 +5,7 @@
 // and stats-dump features all report the same way, so they share this.
 
 #include "framework.h"
+#include <atomic>
 
 namespace t7
 {
@@ -30,6 +31,52 @@ namespace t7
 	inline void append_unlock_log(const std::string& line)
 	{
 		append_unlock_log(line, line);
+	}
+
+	// Logs `line` the first time `key` is seen by this load of the patch, and
+	// never again. For things that can happen on every packet - a dropped
+	// command, a peer on another password - where one line says it happened
+	// and a thousand would bury everything else. Bounded, because keys can be
+	// built from what other players send: after kMaxKeys distinct ones it says
+	// so once and goes quiet.
+	inline void note_once(std::string_view key, const std::string& line)
+	{
+		constexpr std::size_t kMaxKeys = 64;
+		static SRWLOCK lock = SRWLOCK_INIT;
+		static std::unordered_set<std::string> seen;
+		static bool full = false;
+
+		bool overflowed = false;
+		{
+			const ExclusiveLock guard(lock);
+			if (full || seen.contains(std::string(key)))
+				return;
+			if (seen.size() >= kMaxKeys)
+				full = overflowed = true;
+			else
+				seen.emplace(key);
+		}
+		append_unlock_log(overflowed
+			? "network: more than 64 kinds of dropped traffic this session - not listing any more"
+			: line);
+	}
+
+	// note_once for a fixed message on a path that can run for every packet:
+	// after the first time it costs one relaxed load, with no lock.
+	inline void note_first(std::atomic<bool>& done, const char* line)
+	{
+		if (!done.load(std::memory_order_relaxed) && !done.exchange(true))
+			append_unlock_log(line);
+	}
+
+	// Text from another player, made safe to put in the log: printable ASCII
+	// only, at most 32 characters.
+	inline std::string printable(std::string_view text)
+	{
+		std::string out;
+		for (const char c : text.substr(0, 32))
+			out += (c >= 0x20 && c < 0x7F) ? c : '?';
+		return out;
 	}
 
 	// The latest status string of one feature. set() logs only when the text

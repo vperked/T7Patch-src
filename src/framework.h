@@ -82,7 +82,26 @@ inline bool starts_with_icase(std::string_view text, std::string_view prefix)
 }
 
 // Connectionless commands a client is allowed to receive. Everything else is
-// dropped by hkCL_ConnectionlessCMD.
+// dropped by hkCL_ConnectionlessCMD, and the first drop of each command per
+// session is logged to t7patch.unlocks.log.
+//
+// The last four were read out of the game's own handler (CL_ConnectionlessCMD,
+// rva 0x134CD70, September dump), which this list had been silently refusing:
+//   connectResponseMigration  the new host's answer after a host migration;
+//                             the game sends it to the same code as
+//                             connectResponse, so it is exactly as safe.
+//                             Dropping it left migrated sessions half-joined.
+//   relay                     `relay <client> <payload>`: the host forwarding
+//                             traffic between two players who cannot reach
+//                             each other directly (strict NAT). The payload is
+//                             read into a fixed 0x400-byte buffer, and whoever
+//                             receives it runs it through this same filter.
+//                             Dropping it broke only the joins that needed a
+//                             relay - which is why joining failed "sometimes".
+//   loadingnewmap             acted on only when the sender is the server we
+//                             are connected to (the game compares addresses).
+//   vt                        one byte, which the game range-checks (<= 0x11).
+// Still refused on purpose: rcon, echo, and RA (purpose not identified).
 inline constexpr std::string_view legit_packets[] = {
 	"connectResponse",
 	"statresponse",
@@ -98,7 +117,11 @@ inline constexpr std::string_view legit_packets[] = {
 	"ping",
 	"pinga",
 	"steamAuthReq",
-	"cfl"
+	"cfl",
+	"connectResponseMigration",
+	"relay",
+	"loadingnewmap",
+	"vt"
 };
 
 #define CRASH_LOG_NAME "crashes.log"

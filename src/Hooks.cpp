@@ -320,7 +320,14 @@ namespace hooks {
 		// strangers cannot 'pull' us into lobbies.
 		static bool IsBlockedByFriendsOnly(__int64 xuid)
 		{
-			return Protection::IsFriendsOnly && !Protection::IsFriendByXUIDUncached(xuid);
+			const bool blocked = Protection::IsFriendsOnly && !Protection::IsFriendByXUIDUncached(xuid);
+			if (blocked)
+			{
+				static std::atomic<bool> noted{ false };
+				t7::note_first(noted, "network: ignored an invite or join from a non-friend - "
+					"\"Only friends can join my lobby\" is on (first this session)");
+			}
+			return blocked;
 		}
 
 		void hkLiveInvites_AcceptInvite(UINT controllerIndex, DWORD* message, __int64 recepientXUID)
@@ -413,6 +420,8 @@ namespace hooks {
 			if (msg && msg->cursize > maxErrorPacketSize &&
 				!Protection::I_stricmp(message, "error"))
 			{
+				static std::atomic<bool> noted{ false };
+				t7::note_first(noted, "network: dropped an oversized 'error' packet (first this session)");
 				return 1;
 			}
 
@@ -421,6 +430,9 @@ namespace hooks {
 				return CL_ConnectionlessCMD(clientNum, from, msg);
 			}
 
+			const std::string name = t7::printable(message);
+			t7::note_once("cmd:" + name, "network: dropped connectionless command '" + name +
+				"' (not on the allowlist; first this session)");
 			return 1;
 		}
 
@@ -622,6 +634,10 @@ namespace hooks {
 			{
 				return bodyLen;
 			}
+			static std::atomic<bool> noted{ false };
+			t7::note_first(noted, "network: dropped a packet whose checksum does not match our lobby "
+				"password - a player on another password, without the patch, or a corrupt packet "
+				"(first this session)");
 			return -1;
 		}
 
@@ -682,7 +698,12 @@ namespace hooks {
 			{
 			case 0x65: // cbuf
 			case 0x6D: // cbuf
+			{
+				static std::atomic<bool> noted{ false };
+				t7::note_first(noted, "network: dropped a console-command instant message (always refused; "
+					"first this session)");
 				return 0;
+			}
 
 			case 0x66: // join request
 				// Always dropped, as ReadP2PPacket already does on the Steam
@@ -692,7 +713,12 @@ namespace hooks {
 				// to read msg_t fields off the raw packet: it dropped nearly every
 				// join request by accident, and dereferenced a pointer taken from
 				// the packet when the sender lined the bytes up.)
+			{
+				static std::atomic<bool> noted{ false };
+				t7::note_first(noted, "network: dropped an instant-message join request (always refused; "
+					"first this session)");
 				return 0;
+			}
 
 			case 0x68: // info request / response
 				if (Protection::CheckPendingInfoRequests(senderXuid, &msg))
@@ -778,7 +804,14 @@ namespace hooks {
 			const auto readByte = reinterpret_cast<LobbyMsgReadByte_t>(PTR_MSG_ReadByte);
 			const auto prefix1 = readByte(lm);
 			const auto prefix2 = readByte(lm);
-			return prefix1 == ZBR_PREFIX_BYTE && prefix2 == ZBR_PREFIX_BYTE2;
+			const bool match = prefix1 == ZBR_PREFIX_BYTE && prefix2 == ZBR_PREFIX_BYTE2;
+			if (!match)
+			{
+				static std::atomic<bool> noted{ false };
+				t7::note_first(noted, "network: dropped a lobby message without our lobby password's "
+					"prefix - a player on another password, or without the patch (first this session)");
+			}
+			return match;
 		}
 
 		// Lobby message fields that carry a LobbyType and must stay in range.
@@ -795,6 +828,9 @@ namespace hooks {
 
 			if (result && IsLobbyTypeKey(key) && (*val < LOBBY_TYPE_FIRST || *val > LOBBY_TYPE_LAST))
 			{
+				static std::atomic<bool> noted{ false };
+				t7::note_first(noted, "network: refused a lobby message with an out-of-range lobby type "
+					"(first this session)");
 				return false;
 			}
 			return result;
@@ -808,18 +844,35 @@ namespace hooks {
 			}
 			if (IsLobbyTypeKey(key))
 			{
-				return *val <= static_cast<unsigned __int32>(LOBBY_TYPE_LAST);
+				if (*val <= static_cast<unsigned __int32>(LOBBY_TYPE_LAST))
+				{
+					return true;
+				}
+				static std::atomic<bool> noted{ false };
+				t7::note_first(noted, "network: refused a lobby message with an out-of-range lobby type "
+					"(unsigned; first this session)");
+				return false;
 			}
 			if (!Protection::I_stricmp(key, "datamask"))
 			{
 				if (*val == 0)
 				{
+					static std::atomic<bool> noted{ false };
+					t7::note_first(noted, "network: refused a lobby message with a zero datamask "
+						"(first this session)");
 					return false;
 				}
 				// Low 4 bits of this state word (sign-extended); while it is
 				// zero, a datamask with bit 9 set is refused.
 				const __int32 state = *(__int32*)REBASE(0x1686E874) << 28 >> 28;
-				return state || !(*val & 512);
+				if (state || !(*val & 512))
+				{
+					return true;
+				}
+				static std::atomic<bool> noted{ false };
+				t7::note_first(noted, "network: refused a lobby message whose datamask has bit 9 set "
+					"while the session state word is zero (first this session)");
+				return false;
 			}
 			return true;
 		}
