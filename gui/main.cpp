@@ -71,25 +71,11 @@ namespace
 	constexpr int kEditValue = 1004;
 	constexpr int kEditLevel = 1005;
 	constexpr int kEditPrestige = 1006;
-	constexpr int kEditVials = 1007;
 	constexpr int kEditSpins = 1008;
 
 	// The patch never queues more than this many factory spins in one run
 	// (kMaximumSpins in src/LootSpin.cpp).
 	constexpr unsigned long long kMaxSpins = 1000;
-
-	// Liquid divinium.
-	//
-	// There is no divinium balance in the stats DDL. The count the game shows
-	// comes from the Demonware loot service, where it sits with loot_xp and
-	// crypto_keys as zb_vials, and nothing written into the stats tree reaches
-	// it. `vialsowed` is the only vial member the tree does have (zombies, 8
-	// bits, so 0..255) and it reads as vials the server still owes the account
-	// rather than a balance - the server may reconcile it away at the next
-	// sync. It is offered because it is the only reachable thing, not because
-	// it is known to work.
-	constexpr const char* kVialsPath = "vialsowed";
-	constexpr unsigned long long kVialsMax = 255;
 
 	// Every stat the editor writes lands in a `statvalue` member, which the
 	// baked schema records as a 32-bit uint (src/StatsSchema.h). That is the
@@ -258,7 +244,6 @@ namespace
 		IdTree,        // which stats tree the names belong to
 		IdApplyStat,
 		IdSetRank,
-		IdVialsApply,
 		IdSpin,
 		IdSpinStop,
 		IdStatRow,     // + row offset, see kStatRowBase
@@ -385,7 +370,7 @@ namespace
 		// Unlocks
 		RECT heroHint{}, unlockRule{}, writeLabel{}, writeHint{};
 		RECT writeRows[9]{};
-		RECT vialsRule{}, vialsLabel{}, vialsField{}, vialsHint{};
+		RECT actionRule{};
 
 		// Stats editor
 		RECT statsIntro{}, searchLabel{}, searchField{}, treeChip{}, listRule{};
@@ -484,7 +469,6 @@ namespace
 		HWND valueField = nullptr;
 		HWND levelField = nullptr;
 		HWND prestigeField = nullptr;
-		HWND vialsField = nullptr;
 		HWND spinsField = nullptr;
 		StatsTree statsTree = StatsTree::Zombies;   // which name table is in use
 		int statScroll = 0;               // first visible match
@@ -978,11 +962,8 @@ namespace
 			box.writeRows[i] = makeRect(kMargin, writeTops[i], 496, writeTops[i] + 20);
 		}
 
-		// One number on its own row, left of the profile write button.
-		box.vialsRule = makeRect(kMargin, 460, kRight, 461);
-		box.vialsLabel = makeRect(kMargin, 464, 152, 482);
-		box.vialsHint = makeRect(kMargin, 482, 152, 498);
-		box.vialsField = makeRect(156, 466, 236, 498);
+		// A rule under the write list, above the profile write button.
+		box.actionRule = makeRect(kMargin, 460, kRight, 461);
 
 		// Factory: what it does, how to use it, then the one count and its buttons.
 		box.factoryIntro = makeRect(kMargin, 92, kRight, 128);
@@ -1080,8 +1061,6 @@ namespace
 				ui.widgets.push_back({ rows[i], WidgetKind::Switch,
 					makeRect(528, writeTops[i] - 1, kRight, writeTops[i] + 21) });
 			}
-			ui.widgets.push_back({ IdVialsApply, WidgetKind::Button,
-				makeRect(244, 466, 340, 498), L"Apply" });
 			ui.widgets.push_back({ IdWriteProfile, WidgetKind::Button,
 				makeRect(392, 466, kRight, 498), L"Save to my profile" });
 		}
@@ -1132,13 +1111,11 @@ namespace
 			L"Close" });
 
 		const bool setup = ui.tab == Tab::Setup;
-		const bool unlocks = ui.tab == Tab::Unlocks;
 		const bool stats = ui.tab == Tab::Stats;
 		const bool maps = ui.tab == Tab::Maps;
 		const bool factory = ui.tab == Tab::Factory;
 		placeField(ui.nameField, box.nameField, setup);
 		placeField(ui.passwordField, box.passwordField, setup);
-		placeField(ui.vialsField, box.vialsField, unlocks);
 		placeField(ui.spinsField, box.spinsField, factory);
 		placeField(ui.searchField, box.searchField, stats);
 		placeField(ui.levelField, box.levelField, stats);
@@ -1558,37 +1535,6 @@ namespace
 	std::string withStat(const std::string& spec, int index, unsigned long long value)
 	{
 		return withPath(spec, statPath(index), value);
-	}
-
-	// What unlock_custom currently parks in kVialsPath, or -1 when there is no
-	// entry, so the box opens showing what is already set rather than empty.
-	long customVials(const std::string& spec)
-	{
-		const std::string head = std::string(kVialsPath) + "=";
-		for (const std::string& entry : splitCustom(spec))
-		{
-			if (entry.size() > head.size() &&
-				entry.compare(0, head.size(), head) == 0)
-			{
-				return strtol(entry.c_str() + head.size(), nullptr, 10);
-			}
-		}
-		return -1;
-	}
-
-	void showVials()
-	{
-		if (!ui.vialsField)
-		{
-			return;
-		}
-		const long current = customVials(ui.config.get("unlock_custom"));
-		wchar_t text[16]{};
-		if (current >= 0)
-		{
-			_snwprintf(text, 15, L"%ld", current);
-		}
-		SetWindowTextW(ui.vialsField, text);
 	}
 
 	// Both owned blocks in one call, in a fixed order so the file is stable.
@@ -2422,42 +2368,6 @@ namespace
 			L" — lands at the next menu refresh.", watch);
 	}
 
-	// Unlocks tab: liquid divinium. Writes kVialsPath into unlock_custom, the
-	// same way the per-map stats go in, and switches the stats target to the
-	// zombies tree because that is the only tree the member exists in. See
-	// kVialsPath for why this is the only reachable thing and why the server
-	// may undo it.
-	void onVialsApplyClicked()
-	{
-		const Stopwatch watch;
-		if (!requirePatch(L"Liquid divinium"))
-		{
-			return;
-		}
-		unsigned long long value = 0;
-		if (!readValue(ui.vialsField, L"Liquid divinium",
-			Bounds{ 0, kVialsMax }, value))
-		{
-			return;
-		}
-
-		cfg::Config fresh;
-		if (!loadForEdit(fresh, watch))
-		{
-			return;
-		}
-		// vialsowed only exists in the zm tree.
-		queueCustomWrite(fresh, withPath(fresh.get("unlock_custom"), kVialsPath, value), "zm");
-		if (!commitProfileWrite(fresh, watch))
-		{
-			return;
-		}
-		noteOk(L"vialsowed set to " + std::to_wstring(value) +
-			L" — lands at the next menu refresh. The stats target is now the zombies "
-			L"tree. The server owns the real balance and may clear it, so check the "
-			L"factory in game.", watch);
-	}
-
 	// Factory tab: asks the patch to repeat the last factory spin it saw,
 	// `gumspin` times. Each spin is a real purchase the server makes, so it
 	// spends Liquid Divinium the account really has and the gums stay. A new
@@ -2561,9 +2471,6 @@ namespace
 			break;
 		case IdSetRank:
 			onSetRankClicked();
-			break;
-		case IdVialsApply:
-			onVialsApplyClicked();
 			break;
 		case IdSpin:
 			onSpinClicked();
@@ -2804,8 +2711,7 @@ namespace
 		else if (ui.tab == Tab::Unlocks)
 		{
 			paintRule(graphics, ui.box.unlockRule);
-			paintRule(graphics, ui.box.vialsRule);
-			paintFieldBox(graphics, ui.box.vialsField);
+			paintRule(graphics, ui.box.actionRule);
 		}
 		else if (ui.tab == Tab::Stats)
 		{
@@ -3081,11 +2987,6 @@ namespace
 			{
 				drawText(dc, rowLabels[i], ui.fontBody, theme::text, ui.box.writeRows[i]);
 			}
-
-			drawText(dc, L"Liquid divinium", ui.fontLabel, theme::text,
-				ui.box.vialsLabel);
-			drawText(dc, L"vialsowed, 0-255", ui.fontSub, theme::textFaint,
-				ui.box.vialsHint);
 		}
 		else if (ui.tab == Tab::Stats)
 		{
@@ -3942,7 +3843,6 @@ namespace
 		ui.valueField = createField(kEditValue, ES_NUMBER, 10);
 		ui.levelField = createField(kEditLevel, ES_NUMBER, 4);
 		ui.prestigeField = createField(kEditPrestige, ES_NUMBER, 3);
-		ui.vialsField = createField(kEditVials, ES_NUMBER, 3);
 		ui.spinsField = createField(kEditSpins, ES_NUMBER, 4);
 		SetWindowTextW(ui.spinsField, L"10");
 
@@ -4084,7 +3984,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 	refreshPatchStatus();
 	refreshInjectLabel();
 	showConfigText();
-	showVials();
 	update::sweepOldFiles();
 	noteInfo(L"Settings file: " + ui.config.path());
 	noteInfo(describeTarget());
