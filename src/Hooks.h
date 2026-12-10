@@ -21,6 +21,8 @@ namespace hooks {
 	}
 
 	extern void ApplyVMTHooks();
+	// Re-hooks the lobby vtable if the game has remade the object. Game thread.
+	extern void MaintainVMTHooks();
 	extern void ApplyMemoryPatches();
 	extern void ApplyHooks();
 	extern void DestroyHooks();

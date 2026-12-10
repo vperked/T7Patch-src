@@ -122,7 +122,6 @@ namespace t7
 		return patch_bytes(address, &value, sizeof(T));
 	}
 
-	// Replaces `size` bytes at `address` with NOPs.
 	inline bool patch_nop(std::uintptr_t address, std::size_t size)
 	{
 		unsigned char nops[16];

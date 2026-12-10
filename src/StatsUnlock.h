@@ -14,8 +14,19 @@
 // The write has to happen on a game thread, so Request() only queues it and
 // DrainPending() - called from a hook that already runs on the main thread -
 // performs it, retrying until the stats tree exists.
+//
+// Every request is one write. Nothing here remembers a request and repeats
+// it later: deciding when the user actually asked for a write is the config
+// reader's job (Protection.cpp), which acts only on a request it sees made
+// while the patch is running, never on one left in the file from an earlier
+// session.
 
 #include <string>
+
+namespace stats_ddl
+{
+	enum class Tree;   // StatsDdl.h
+}
 
 namespace stats_unlock
 {
@@ -48,25 +59,27 @@ namespace stats_unlock
 		// repeats until the array runs out. More than one `[*]` is allowed, so a
 		// nested array is reachable in one entry, up to a cap on how many leaves
 		// the entry covers (stats_check::kMaxExpansion). An array member always
-		// needs an index or a `[*]`: it is refused otherwise.
+		// needs an index or a `[*]`: it is refused otherwise. An entry tagged
+		// `mp:`, `zm:` or `cp:` is written only into that tree.
 		std::string custom;
 		// Weapon level written when `levels` is on, 0..15.
 		int weaponLevel = 15;
 		// Push the result up to Demonware so it survives the session. The
 		// game saves locally on its own schedule either way.
 		bool upload = true;
+		// The tree to write into (`statsmode` / `stat_mode` in t7patch.conf);
+		// Auto is whatever the game is in.
+		stats_ddl::Tree tree{};
 
-		// Every field, so a request can be compared with the last one written.
-		bool operator==(const Selection&) const = default;
+		bool empty() const
+		{
+			return !items && !levels && !pro && !bits && !music && !camos &&
+				!missions && !blackmarket && custom.find_first_not_of(" \t;,") == std::string::npos;
+		}
 	};
 
-	void SetSelection(const Selection& selection);
-
-	// Queues a write. Safe to call from any thread, repeatedly. A request whose
-	// settings match the last successful write this session is skipped (with a
-	// report line), so re-requesting on every config edit costs nothing; pass
-	// `force` to write again regardless.
-	void Request(bool force = false);
+	// Queues one write of `selection`. Safe to call from any thread.
+	void Request(const Selection& selection);
 
 	// Performs a queued write. Must be called on a game thread.
 	void DrainPending();

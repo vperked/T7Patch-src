@@ -278,14 +278,12 @@ static_assert(offsetof(LobbyMsg, packageType) + sizeof(__int32) == 0x44, "LobbyM
 static_assert(offsetof(InfoResponseLobby, lobbyParams) == 0x70, "InfoResponseLobby layout");
 static_assert(sizeof(InfoResponseLobby) == 0xA0, "InfoResponseLobby layout");
 
-// ---------------------------------------------------------------------------
 // Stats / DDL storage
 //
 // Every persistent stat lives in a DDL ("data definition language") tree that
 // LiveStats owns per controller and per session mode. Only pointers to these
 // objects ever cross the boundary in offsets.h, and the patch never
 // dereferences one, so the layouts are deliberately left opaque.
-// ---------------------------------------------------------------------------
 
 struct DDLState;   // cursor into a DDL tree (a member reached by name/index/path)
 struct DDLContext; // one controller's live DDL buffer for a stats file

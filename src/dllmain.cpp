@@ -1,12 +1,9 @@
 #include "framework.h"
+#include "ReportLog.h"
 
 #include <array>
 #include <atomic>
 #include <map>
-
-// ---------------------------------------------------------------------------
-// ntdll helpers
-// ---------------------------------------------------------------------------
 
 using NtSuspendProcess_t = LONG(NTAPI*)(HANDLE ProcessHandle);
 
@@ -29,9 +26,7 @@ static void SuspendProcess()
 	for (;;) {}
 }
 
-// ---------------------------------------------------------------------------
-// Known game crashes that can be stepped over
-// ---------------------------------------------------------------------------
+// Known game crashes that can be stepped over.
 
 namespace
 {
@@ -121,10 +116,6 @@ namespace
 			RaiseScriptRuntimeError(context, 0);
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Crash logging
-// ---------------------------------------------------------------------------
 
 namespace
 {
@@ -289,11 +280,8 @@ namespace
 	}
 }
 
-// ---------------------------------------------------------------------------
 // Top-level exception hook (called by KiUserExceptionDispatcher before any
 // vectored or frame-based handler runs).
-// ---------------------------------------------------------------------------
-
 static void ExceptHook(PEXCEPTION_RECORD ExceptionRecord, PCONTEXT ContextRecord)
 {
 	if (is_unhooking)
@@ -346,10 +334,6 @@ static void ExceptHook(PEXCEPTION_RECORD ExceptionRecord, PCONTEXT ContextRecord
 	SuspendProcess();
 }
 
-// ---------------------------------------------------------------------------
-// KiUserExceptionDispatcher hook installation
-// ---------------------------------------------------------------------------
-
 namespace
 {
 	// Windows 10+: `cld; mov rax, [rip+X]` - X is Wow64PrepareForException,
@@ -370,8 +354,7 @@ namespace
 
 	// Only reached if the slot was taken without the original being
 	// recorded, which InstallHook does not allow. Kept as a last resort:
-	// swallowing exceptions is survivable for a process on its way out, and
-	// was what uninstalling always did before the original was saved.
+	// swallowing exceptions is survivable for a process on its way out.
 	void NullExceptionHook(PEXCEPTION_RECORD, PCONTEXT) {}
 
 	std::uintptr_t GetKiUserExceptionDispatcher()
@@ -494,35 +477,41 @@ namespace
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Exports
-// ---------------------------------------------------------------------------
-
 static bool g_patched = false;
 
-static void RunPatching()
+// What zbr_run_gamemode_lui hands back as the remote thread's exit code, so
+// the settings window can tell "started" from "loaded but refused to start".
+// The high half is a marker: a thread that exits with anything else ran a
+// build from before this existed, which said nothing either way.
+namespace start_result
+{
+	constexpr DWORD Marker = 0x7A700000;
+	constexpr DWORD Started = Marker | 0;
+	constexpr DWORD BadKey = Marker | 1;
+	constexpr DWORD ArxanFailed = Marker | 2;
+	constexpr DWORD MinHookFailed = Marker | 3;
+}
+
+static DWORD RunPatching()
 {
 	if (g_patched)
-		return;
+		return start_result::Started;
 
-	// Set the process priority to above normal to help with performance
 	SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
 
 	std::string arxanMessage;
 	if (!arxan_bypass::install(arxanMessage))
 	{
-		arxanMessage = "T7 Patch: " + arxanMessage + "\n";
-		OutputDebugStringA(arxanMessage.c_str());
-		return;
+		t7::append_unlock_log("patch: not started - " + arxanMessage);
+		return start_result::ArxanFailed;
 	}
 
 	if (MH_Initialize() != MH_OK)
 	{
-		OutputDebugStringA("T7 Patch: MinHook failed to initialize.\n");
-		return;
+		t7::append_unlock_log("patch: not started - MinHook failed to initialize");
+		return start_result::MinHookFailed;
 	}
 
-	// Set a default player name if none is set
 	if (!*Protection::CustomName)
 	{
 		t7::copy_string(Protection::CustomName, "Unknown Soldier");
@@ -532,12 +521,10 @@ static void RunPatching()
 	// through Protection's game-function pointers - hkCL_GetConfigString uses
 	// Protection::I_stricmp on its first line - and those are statics that
 	// start as nullptr in every freshly loaded module. Binding them after
-	// ApplyHooks() left a window in which the game, which calls
-	// CL_GetConfigString constantly, could enter the hook and call through
-	// null: an "execute of 0x0" that ends the process. It is a tiny window, so
-	// a first injection usually got away with it, but a reload rolls the dice
-	// again with a fresh set of null statics, which is what killed roughly one
-	// hot-swap in five.
+	// ApplyHooks() leaves a window in which the game, which calls
+	// CL_GetConfigString constantly, can enter the hook and call through
+	// null: an "execute of 0x0" that ends the process (on a reload, roughly
+	// one hot-swap in five).
 	Protection::bind_game_functions();
 	// Same reason, for state rather than code: the hooks read the network
 	// password on their first call and it is XORed into every packet checksum,
@@ -552,18 +539,22 @@ static void RunPatching()
 	Protection::install();
 
 	g_patched = true;
+	return start_result::Started;
 }
 
 // Kept for injectors that still call it: the patch now always reads and writes
 // t7patch.conf itself, so there is nothing left to switch.
 EXPORT void EnableInjectorlessInstall() {}
 
-EXPORT void zbr_run_gamemode_lui(const char* input)
+// Called as a remote thread's entry point, so its return value is the
+// thread's exit code (see start_result).
+EXPORT DWORD zbr_run_gamemode_lui(const char* input)
 {
 	if (input && CONST32("serious_anticrash_2023") == GSCUHashing::canon_hash(input))
 	{
-		RunPatching();
+		return RunPatching();
 	}
+	return start_result::BadKey;
 }
 
 EXPORT void Unload()
@@ -577,12 +568,10 @@ EXPORT void Unload()
 	Protection::stop_background_tasks();
 
 	// Freeze every other thread for the WHOLE teardown, not just one step of
-	// it. The earlier version suspended threads only around the debug-register
-	// clear and resumed them before the rest ran, which left the game's own
-	// threads running through DestroyHooks(), Protection::uninstall() and the
-	// dispatcher restore - the window that killed roughly one swap in a dozen.
-	// Here they stay suspended from before the first byte is touched until
-	// after the last one is restored.
+	// it: the game's own threads must not run through DestroyHooks(),
+	// Protection::uninstall() or the dispatcher restore. They stay suspended
+	// from before the first byte is touched until after the last one is
+	// restored.
 	//
 	// Clearing Dr7 while suspended removes the hardware breakpoints Protection
 	// set on each thread, so none of them can trip a debug exception into a
@@ -616,8 +605,7 @@ EXPORT void Unload()
 	// return addresses already on a game thread's stack. A disabled trampoline
 	// still holds valid relay code, so such a return stays harmless as long as
 	// the memory remains mapped; MH_Uninitialize() frees it and turns every
-	// one of those stale return addresses into a landmine - the quiet exits
-	// with no crash log fit exactly that. Leaking one small MinHook block per
+	// one of those stale return addresses into a landmine. Leaking one small MinHook block per
 	// unload mirrors the never-FreeLibrary design and is bounded and benign.
 	g_patched = false;
 }

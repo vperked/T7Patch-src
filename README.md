@@ -107,23 +107,26 @@ believable accuracy, wins and losses add up to the games played. It is generated
 once and then kept, so saving again does not reroll it. Challenge and medal
 progress is left alone.
 
-**Liquid divinium** is the one box here that probably will not work; it is there
-so you can find out rather than wonder. Your divinium balance is not in the
-stats at all — it lives on Demonware's loot service, which the patch cannot
-reach. The closest thing the stats do have is `vialsowed`, an 8-bit zombies
-counter (0–255) of vials the server still owes you. **Apply** writes that; the
-server may honour it, ignore it, or clear it at the next sync, so check the
-factory in game. For gobblegums you can count on, use the **Factory** tab.
+There is no Liquid Divinium option: your divinium balance is not in the stats at
+all — it lives on Demonware's loot service, which the patch cannot reach. For
+gobblegums, use the **Factory** tab, which spends divinium you really have.
+
+The career stats are multiplayer counters, so they are only ever written into
+the multiplayer stats tree, whichever mode you are in when you press the button.
 
 Writing to your profile needs the patch running, because the patch is the part
-that does the writing. The Activity box shows what the patch reported back.
+that does the writing. Each press writes once: nothing is written again the next
+time you start the game. The Activity box shows what the patch reported back,
+including anything it refused or could not do.
 
 ### Stats
 
 For advanced users. Every counter the game keeps, by name — search for one, type
 a number, press **Apply**, and it is written while you play. The switch at the
-top picks the **Zombies**, **Multiplayer** or **Campaign** set of names. A
-written value shows up at the next menu refresh.
+top picks the **Zombies**, **Multiplayer** or **Campaign** set of names, and
+Apply writes into that tree only. A written value shows up at the next menu
+refresh. Apply writes just that one stat, once — it does not run the Unlocks tab's
+groups with it, and it is not written again later.
 
 Most people never need this tab. The Unlocks tab covers what it is normally for.
 
@@ -138,15 +141,17 @@ refresh.
 
 Spins the zombies Gobblegum factory for you. Spin it once by hand in game, then
 type how many more spins you want and press **Spin**; the patch repeats that
-exact spin, a quarter second apart, and stops by itself when the game refuses
-one (out of Liquid Divinium). **Stop** ends a run early.
+exact spin, about one and a half seconds apart, and stops by itself after the
+game refuses several in a row (out of Liquid Divinium). **Stop** ends a run
+early.
 
 > **Every spin is a real purchase.** It spends divinium you really have and
 > leaves you really holding the gum.
 
 Under the hood this sets `gumspin` (the count) and `gumspin_request` (a fresh
 value per press, so the same count can run twice) in `t7patch.conf`.
-`gumspin_interval` sets the gap in milliseconds; 100 is the minimum.
+`gumspin_interval` sets the gap in milliseconds; 1500 is the default and the
+minimum.
 
 ---
 
@@ -321,12 +326,33 @@ servers did not agree. The `unlockall`, `unlockallkey`, `gumcount` and
 window drops them the next time it saves.
 
 The settings window's Unlock All turns every group on and requests that write.
-Calling cards and the faked career stats go through `unlock_custom`, which accepts
-`path=value` entries where a component may be `name`, `name[index]` or `name[*]`:
+The faked career stats go through `unlock_custom`, which accepts `path=value`
+entries where a component may be `name`, `name[index]` or `name[*]`. An entry
+may start with `mp:`, `zm:` or `cp:`, and is then written only into that tree
+(and skipped, with a note in the log, everywhere else):
 
 ```
-unlock_custom=emblemstats/icons[*]/unlocked=1; playerstatslist[250]/statvalue=23605
+unlock_custom=emblemstats/icons[*]/unlocked=1; mp:playerstatslist[250]/statvalue=23605
 ```
+
+### When a write happens
+
+A write happens when it is asked for while the patch is running, never because
+the file still holds a request from an earlier session. The patch's first read
+of `t7patch.conf` after it starts only records where things stand. After that:
+
+| Key | Does |
+|---|---|
+| `unlock_request` | A new value writes the profile selection (the `unlock_*` switches plus `unlock_custom`) once, into `statsmode`'s tree |
+| `unlockprofile` | Switching it from `0` to `1` does the same, for hand edits |
+| `stat_request` | A new value writes `stat_writes` once, into `stat_mode`'s tree, with every group switched off — this is what the Stats, Level and Maps tabs use |
+| `statsdump` | Switching it from `0` to `1` dumps the tree once |
+
+Earlier builds acted on `unlockprofile=1` every time the game started, and kept
+stat edits in `unlock_custom`, so an old edit was written — and uploaded — again
+at every injection, sometimes into another mode's tree. The settings window now
+removes stat edits it left in `unlock_custom`, tags old career stats `mp:`, and
+leaves `unlockprofile` at `0`.
 
 Every entry is checked against the baked schema (`src/StatsSchema.h`) before
 anything is written, by `src/StatsPathCheck.h`: the member has to exist in the
@@ -340,9 +366,9 @@ cannot offer a number the write would reject.
 
 ## Stats mode
 
-The profile writer (`unlockprofile`, `unlock_custom`) and the stats dump
+The profile write (`unlock_request`, `unlockprofile`) and the stats dump
 (`statsdump`) work on one session mode's stats tree. `statsmode` in
-`t7patch.conf` says which:
+`t7patch.conf` says which (stat edits carry their own, in `stat_mode`):
 
 ```
 statsmode=auto     # default: whatever the game is in right now
@@ -388,7 +414,7 @@ exercises `src\StatsPathCheck.h` against the baked schema, and
 header needs the game, so the checks run on the spot. They go first and a
 failure throws, so a broken check cannot be built past. Most of the cases are
 there to keep the paths the patch itself writes — calling cards, stat edits,
-rank setting, per-map stats, liquid divinium — accepted, because a check that
+rank setting, per-map stats, tree tags — accepted, because a check that
 wrongly refuses one of those breaks a working feature with nothing but a line in
 the log to show for it.
 

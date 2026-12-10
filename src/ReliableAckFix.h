@@ -1,8 +1,6 @@
 #pragma once
 
-// -----------------------------------------------------------------------------
 // reliableAck host-side bounds check   ***on by default, September build only; set T7_ENABLE_RELIABLEACK_FIX=0 to disable***
-// -----------------------------------------------------------------------------
 //
 // What it guards. On the host, each client carries two counters: reliableSequence
 // (the last reliable command the host has queued for that client) and
@@ -22,17 +20,15 @@
 // (the function, the two offsets, the ring size) was read from the September
 // 2026 build; see PROVENANCE.
 //
-// SAFETY. This module is ON by default (T7_ENABLE_RELIABLEACK_FIX defaults to 1
-// below); define it to 0 in the build to ship without it. The four constants
-// below are filled and verified (see PROVENANCE); leaving any of them 0 is a
-// COMPILE ERROR by design, because T7Patch writes into live process memory for
-// every user and a guessed offset is not a bug that fails gracefully - it is a
-// crash on load for everyone. The guard installs on the SEPTEMBER build only
-// (InstallHooks gates on current_build) and only after the build is recognized
-// (dllmain bails on an unsupported build before ApplyHooks). The detour writes
-// only the acknowledge, only in the INT_MIN-wrap case, and only the value the
-// engine itself writes there on receive. Re-verify the four values before
-// trusting a new build, and see
+// SAFETY. The four constants below are filled and verified (see PROVENANCE);
+// leaving any of them 0 is a COMPILE ERROR by design, because T7Patch writes
+// into live process memory for every user and a guessed offset is not a bug
+// that fails gracefully - it is a crash on load for everyone. The guard
+// installs on the SEPTEMBER build only (InstallHooks gates on current_build)
+// and only after the build is recognized (dllmain bails on an unsupported build
+// before ApplyHooks). The detour writes only the acknowledge, only in the
+// INT_MIN-wrap case, and only the value the engine itself writes there on
+// receive. Re-verify the four values before trusting a new build, and see
 // InstallHooks before extending the guard to February.
 //
 // PROVENANCE (filled 2026-12-01). All four values recovered from the live
@@ -48,11 +44,8 @@
 //       ring[i & 0x7F]           // 0x7F => MAX_RELIABLE_COMMANDS == 128
 // and the engine's own receive-side clamp, which computes
 //   (cl->reliableSequence[+0x5030] - cl->reliableAcknowledge[+0x5034]) and
-//   compares against 0x80 (128) in SIGNED 32-bit. That clamp overflows for a
-//   hostile acknowledge near INT_MIN (the subtraction wraps negative and slips
-//   under the 0x80 bound), leaving reliableAcknowledge unclamped and driving a
-//   ~2-billion-iteration ring walk. ack_in_window()'s int64 widening is exactly
-//   what closes that hole - so this guard is not redundant with the engine's.
+//   compares against 0x80 (128) in SIGNED 32-bit - the INT_MIN wrap described
+//   above, so this guard is not redundant with the engine's.
 // Struct offsets are unaffected by the September code-section deletion.
 // Not re-verified against a February dump (none on hand); the RVA relies on the
 // asserted 0x6C0 mapping in GameBuild.h.
@@ -66,8 +59,6 @@ namespace reliable_ack_fix
 	// inside the only range the host can safely trust. Signed on purpose - a
 	// negative or wrapped value read from a hostile client has to compare as
 	// out-of-window, not as a huge unsigned that slips under the upper bound.
-	// Written as a free function so it can be unit-tested exactly like
-	// stats_check, with no game attached (see the note in InstallHooks).
 	inline bool ack_in_window(std::int32_t reliableSequence,
 		std::int32_t reliableAcknowledge,
 		std::int32_t maxReliableCommands)
@@ -116,9 +107,8 @@ namespace reliable_ack_fix
 	// walk (ack+1 .. seq) does not run for it and every ring index is masked, so
 	// it reads nothing out of bounds; and the original consumer's own tail sets
 	// reliableAcknowledge = reliableSequence, which is how a client that connects
-	// with a stale, higher acknowledge gets back in step. Stepping in front of
-	// that kept such a client from ever receiving reliable commands, so joining
-	// players hung until they timed out.
+	// with a stale, higher acknowledge gets back in step; stepping in front of
+	// it leaves joining players receiving nothing until they time out.
 	inline bool should_drop(std::int32_t reliableSequence,
 		std::int32_t reliableAcknowledge,
 		std::int32_t maxReliableCommands)
@@ -130,12 +120,8 @@ namespace reliable_ack_fix
 	}
 }
 
-// Enabled by default (see SAFETY above: September build only). The fix reads
-// the two counters and, only in the INT_MIN-wrap case, writes the engine's own
-// reset value into the acknowledge; ApplyHooks runs only after the build is
-// recognized, so a default-on guard carries the same risk profile as every
-// other hook here.
-// To ship without it, define T7_ENABLE_RELIABLEACK_FIX=0 in the build.
+// Enabled by default (see SAFETY above: September build only). To ship without
+// it, define T7_ENABLE_RELIABLEACK_FIX=0 in the build.
 #ifndef T7_ENABLE_RELIABLEACK_FIX
 #define T7_ENABLE_RELIABLEACK_FIX 1
 #endif
@@ -148,7 +134,6 @@ namespace reliable_ack_fix
 
 namespace reliable_ack_fix
 {
-	// ---- consumer function ---------------------------------------------------
 	// The host-side function that consumes a client's reliable acknowledge - the
 	// one that reads it off the client and walks/trims the reliable-command ring
 	// (SV_UpdateServerCommandsToClient here; see PROVENANCE).
@@ -173,7 +158,6 @@ namespace reliable_ack_fix
 		#error "reliableAck fix enabled but T7_RELIABLEACK_CONSUMER_RVA is 0 - it needs the consumer's February-2026 RVA."
 	#endif
 
-	// ---- counter offsets ------------------------------------------------------
 	// Byte offsets of the two counters inside the per-client host struct (no
 	// client_t exists in this tree; they were read off the struct in IDA). Both
 	// are 32-bit signed ints; if a build widened them, change the reads in
@@ -188,7 +172,6 @@ namespace reliable_ack_fix
 		#error "reliableAck fix: the client-struct field offsets T7_RELIABLEACK_OFF_SEQUENCE / _ACKNOWLEDGE cannot be 0."
 	#endif
 
-	// ---- ring size ------------------------------------------------------------
 	// The ring size (MAX_RELIABLE_COMMANDS), 128 on this build. Re-confirm it on
 	// any new build: the ring index is masked with (size - 1), so a value larger
 	// than the real ring re-opens the exact out-of-bounds this guard is meant to
@@ -200,8 +183,7 @@ namespace reliable_ack_fix
 		#error "reliableAck fix: T7_RELIABLEACK_MAX_RELIABLE_COMMANDS cannot be 0 (the reliable-command ring size)."
 	#endif
 
-	// ---- signature -----------------------------------------------------------
-	// Verified on the September build (see PROVENANCE); re-verify on a new one.
+	// Signature verified on the September build (see PROVENANCE); re-verify on a new one.
 	// On x64 the first two pointer args arrive in rcx/rdx regardless of extra
 	// parameters, so (client*, msg*) is read correctly even if the real function
 	// takes more. Two things still have to match the original or the hook is

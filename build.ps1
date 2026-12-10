@@ -187,7 +187,7 @@ if (-not $NoGui) {
         "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00", "-Ibuild"
     )
     $guiLibs = @("-lgdiplus", "-lgdi32", "-luser32", "-ladvapi32", "-lshell32", "-lole32",
-        "-lwinhttp")   # winhttp: the settings window checks GitHub for a newer release
+        "-lwinhttp", "-lbcrypt")   # winhttp: the settings window checks GitHub for a newer release; bcrypt: it checks the download's SHA-256
     $guiInputs = @("gui\main.cpp", "gui\config.cpp", "gui\inject.cpp", "gui\update.cpp",
         "gui\util.cpp")
     if ($hasWindres) { $guiInputs += $guiResource }
@@ -264,6 +264,11 @@ if ($Load) {
     if ($LASTEXITCODE -ne 0) { throw "git commit failed ($LASTEXITCODE)" }
     & git push
     if ($LASTEXITCODE -ne 0) { throw "git push failed ($LASTEXITCODE) - the release was not created." }
+    # The commit just pushed. Without --target, gh tags the tip of the
+    # default branch on the server, which is a different commit whenever this
+    # is run from another branch or the default branch moved meanwhile.
+    $releaseCommit = (& git rev-parse HEAD).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "git rev-parse failed ($LASTEXITCODE)" }
 
     # gh refuses when no default repository is set, so name it outright.
     # Derived from the origin remote: no hardcoded owner, and a fork works.
@@ -278,8 +283,8 @@ if ($Load) {
     # settings window asks for exactly that endpoint.
     # The loose binaries go up beside the zip so the settings window can
     # update itself with a plain download - it has no unzip of its own.
-    & gh release create $tag $zipPath $Output $GuiOutput --repo $repo --title "T7 Patch $version" --notes-file $notesPath
+    & gh release create $tag $zipPath $Output $GuiOutput --repo $repo --target $releaseCommit --title "T7 Patch $version" --notes-file $notesPath
     if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
 
-    Write-Host "Released $tag -> https://github.com/vperked/T7Patch-src/releases/tag/$tag"
+    Write-Host "Released $tag -> https://github.com/$repo/releases/tag/$tag"
 }

@@ -22,9 +22,8 @@ namespace
 	// Demonware, which spends the vials and grants the gum. Replaying it fast
 	// makes the server give up - the game then shows "An error has occurred
 	// running Dr. Monty's Machine" and reconciles (gum or refund) at the next
-	// start. 100 ms was a local-call floor and far below what the round trip
-	// takes, so the floor is now a pace the server has a chance of keeping up
-	// with. A refusal still doubles it from there.
+	// start. So the floor is a pace the server has a chance of keeping up
+	// with; a refusal doubles it from there.
 	constexpr int kMinimumIntervalMs = 1500;
 	constexpr int kMaximumSpins = 1000;
 	// A refused spend is usually the last purchase still being settled, not an

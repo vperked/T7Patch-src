@@ -2,15 +2,12 @@
 
 // Checking a user-written `path=value` entry before anything is written.
 //
-// The live tree already refuses a path it does not have, so a wrong name only
-// ever cost a refused write. What it could not catch:
+// The live tree already refuses a path it does not have. What it cannot catch:
 //
-//   * a value that is not a number at all - std::atoi read "all" and "1e6" as
-//     0 and that 0 went into the stat,
+//   * a value that is not a number at all ("all", "1e6"),
 //   * a value wider than the member it lands in - DDL_WriteUInt takes one int
-//     and members are 1, 8, 16 or 32 bits, so `vialsowed=300` arrived with
-//     bits the member had nowhere to put,
-//   * an index that is not a number - "[x]" became [0] and "[-3]" became -3.
+//     and members are 1, 8, 16 or 32 bits,
+//   * an index that is not a number ("[x]", "[-3]").
 //
 // The baked schema in StatsSchema.h carries every member's type, array length
 // and maximum, so all three are answerable here, with no game and no tree:
@@ -50,7 +47,7 @@ namespace stats_check
 	};
 
 	// Where a schema lives for one tree. Empty when there is nothing to check
-	// against, in which case the caller writes unchecked as it always did.
+	// against, in which case the caller writes unchecked.
 	struct SchemaTables
 	{
 		const DdlMember* members = nullptr;
@@ -76,9 +73,7 @@ namespace stats_check
 	//
 	// The limit is checked before each digit lands rather than after the whole
 	// number is built, so there is no point at which an over-wide entry has
-	// wrapped: that is what the old code got wrong in the other direction,
-	// where std::atoi returned a saturated or negative number and the caller
-	// could not tell it from a real one. Leading zeros are skipped first, so
+	// wrapped. Leading zeros are skipped first, so
 	// the check bounds the value and not the typing: "0000000001" is 1.
 	inline bool ParseDigits(const std::string& text, unsigned long long limit,
 		unsigned long long& out)
@@ -157,8 +152,8 @@ namespace stats_check
 			return true;
 		}
 		const auto close = body.find(']', open);
-		// The index has to be the last thing in the component: `name[3]junk` and
-		// `name[3][4]` were read as `name[3]` and the rest silently dropped.
+		// The index has to be the last thing in the component (`name[3]junk` and
+		// `name[3][4]` are refused).
 		if (close == std::string::npos || close + 1 != body.size())
 		{
 			return false;
@@ -181,10 +176,9 @@ namespace stats_check
 	// More than one `[*]` is allowed. Nested arrays are the only way to reach
 	// the things a user actually asks for - a weapon's own camo challenges
 	// (`itemstats[*]/stats[*]/challengevalue`) and a campaign mission's
-	// difficulties (`playerstatsbymap[*]/completeddifficulties[*]`) - and the
-	// walk in applyPath always handled them. What stops a nonsense path from
-	// multiplying into every combination is no longer a refusal here but a
-	// bound on how many leaves the path covers, measured against the schema in
+	// difficulties (`playerstatsbymap[*]/completeddifficulties[*]`). What stops
+	// a nonsense path from multiplying into every combination is a bound on
+	// how many leaves the path covers, measured against the schema in
 	// ResolveSteps and enforced again as a write budget in applyPath.
 	inline bool ParsePath(const std::string& pathText, std::vector<PathStep>& out)
 	{
@@ -218,6 +212,37 @@ namespace stats_check
 	// magnitude of room above anything real while still refusing a path that
 	// has clearly gone wrong.
 	inline constexpr long long kMaxExpansion = 65536;
+
+	// An entry may start with `mp:`, `zm:` or `cp:` to say which stats tree it
+	// was written for. Indices into playerstatslist mean a different stat in
+	// each tree, so a tagged entry is only ever applied to its own tree and is
+	// skipped everywhere else. Returns the tag ("" for an untagged entry) and
+	// leaves the rest of the entry in `rest`. A colon is never part of a path,
+	// so anything else before one is not a tag and the entry is left whole
+	// (the path check then refuses it).
+	inline std::string SplitTreeTag(const std::string& entry, std::string& rest)
+	{
+		const std::string body = trimmed(entry);
+		const auto colon = body.find(':');
+		if (colon != std::string::npos)
+		{
+			std::string tag = trimmed(body.substr(0, colon));
+			for (char& c : tag)
+			{
+				if (c >= 'A' && c <= 'Z')
+				{
+					c = static_cast<char>(c - 'A' + 'a');
+				}
+			}
+			if (tag == "mp" || tag == "zm" || tag == "cp")
+			{
+				rest = trimmed(body.substr(colon + 1));
+				return tag;
+			}
+		}
+		rest = body;
+		return {};
+	}
 
 	// The leaf `steps` ends at, or nullptr with `why` set. Mirrors the walk the
 	// write itself does: a non-final step has to be a struct, an indexed step

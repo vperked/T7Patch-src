@@ -3,7 +3,9 @@
 #include "util.h"
 
 #include <winhttp.h>
+#include <bcrypt.h>
 
+#include <cctype>
 #include <cstring>
 #include <cwctype>
 #include <iterator>
@@ -49,9 +51,6 @@ namespace update
 			}
 		}
 
-		// -----------------------------------------------------------------
-		// HTTPS
-		// -----------------------------------------------------------------
 		class InternetHandle
 		{
 		public:
@@ -196,9 +195,6 @@ namespace update
 			return value;
 		}
 
-		// -----------------------------------------------------------------
-		// Update check
-		// -----------------------------------------------------------------
 		struct Version
 		{
 			int major = 0;
@@ -279,7 +275,6 @@ namespace update
 			return 0;
 		}
 
-		// -----------------------------------------------------------------
 		// Installing an update
 		//
 		// Only reached when "Install updates automatically" is on and the
@@ -296,7 +291,6 @@ namespace update
 		// The patch DLL is skipped while the game holds it - renaming it
 		// under a running game would leave the game on the old code with no
 		// way back.
-		// -----------------------------------------------------------------
 
 		// The folder this executable runs from, "." when it cannot be told.
 		std::wstring exeFolder()
@@ -305,29 +299,149 @@ namespace update
 			return folder.empty() ? std::wstring(L".") : folder;
 		}
 
-		// The download URL of one asset in a GitHub release payload. Each
-		// asset object carries "name" before "browser_download_url", so the
-		// first URL after the matching name is that asset's.
-		std::string assetUrl(const std::string& json, const char* assetName)
+		std::size_t skipSpace(const std::string& json, std::size_t at)
 		{
-			const std::string needle = std::string("\"name\":\"") + assetName + "\"";
-			const std::size_t at = json.find(needle);
-			if (at == std::string::npos)
+			while (at < json.size() &&
+				(json[at] == ' ' || json[at] == '\t' || json[at] == '\r' || json[at] == '\n'))
+			{
+				++at;
+			}
+			return at;
+		}
+
+		// Finds `"key"` followed by a colon, with any spacing around it, at or
+		// after `from`. Returns the position just past the colon.
+		std::size_t findKey(const std::string& json, const std::string& key, std::size_t from)
+		{
+			const std::string quoted = "\"" + key + "\"";
+			for (std::size_t at = json.find(quoted, from); at != std::string::npos;
+				at = json.find(quoted, at + 1))
+			{
+				const std::size_t colon = skipSpace(json, at + quoted.size());
+				if (colon < json.size() && json[colon] == ':')
+				{
+					return colon + 1;
+				}
+			}
+			return std::string::npos;
+		}
+
+		// The string value starting at `at` (after skipping spaces), or empty.
+		// Release names and URLs have no escapes worth decoding.
+		std::string stringAt(const std::string& json, std::size_t at)
+		{
+			at = skipSpace(json, at);
+			if (at >= json.size() || json[at] != '"')
 			{
 				return {};
 			}
-			const std::size_t key = json.find("\"browser_download_url\"", at);
-			if (key == std::string::npos)
+			const std::size_t close = json.find('"', at + 1);
+			return close == std::string::npos ? std::string() : json.substr(at + 1, close - at - 1);
+		}
+
+		// One asset in a GitHub release payload: its download URL and, when
+		// GitHub reports one, its SHA-256 (the asset's "digest").
+		struct Asset
+		{
+			std::string url;
+			std::string sha256;   // lowercase hex, or empty
+		};
+
+		// The asset objects sit in "assets": [...], each one a flat object
+		// apart from "uploader". Its fields are read up to the next asset's
+		// "browser_download_url" boundary, so a field from the next asset is
+		// never taken for this one. Spacing is not assumed: the API sends
+		// compact JSON only for some Accept headers.
+		Asset findAsset(const std::string& json, const char* assetName)
+		{
+			Asset asset;
+			for (std::size_t at = findKey(json, "name", 0); at != std::string::npos;
+				at = findKey(json, "name", at))
+			{
+				if (stringAt(json, at) != assetName)
+				{
+					continue;
+				}
+				const std::size_t urlAt = findKey(json, "browser_download_url", at);
+				if (urlAt == std::string::npos)
+				{
+					return {};
+				}
+				asset.url = stringAt(json, urlAt);
+				// "digest" comes before the URL in GitHub's payload; look for it
+				// between the name and the URL, falling back to just after it.
+				std::size_t digestAt = findKey(json, "digest", at);
+				const std::size_t nextAsset = findKey(json, "browser_download_url", urlAt);
+				if (digestAt != std::string::npos &&
+					(nextAsset == std::string::npos || digestAt < nextAsset))
+				{
+					const std::string digest = stringAt(json, digestAt);
+					if (digest.rfind("sha256:", 0) == 0)
+					{
+						asset.sha256 = digest.substr(7);
+						for (char& c : asset.sha256)
+						{
+							c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+						}
+					}
+				}
+				return asset;
+			}
+			return asset;
+		}
+
+		// SHA-256 of a file as lowercase hex, empty on any failure.
+		std::string sha256Of(const std::wstring& path)
+		{
+			const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+				nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (file == INVALID_HANDLE_VALUE)
 			{
 				return {};
 			}
-			const std::size_t open = json.find('"', json.find(':', key) + 1);
-			if (open == std::string::npos)
+			BCRYPT_ALG_HANDLE algorithm = nullptr;
+			BCRYPT_HASH_HANDLE hash = nullptr;
+			unsigned char digest[32]{};
+			bool ok = BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&algorithm,
+					BCRYPT_SHA256_ALGORITHM, nullptr, 0)) &&
+				BCRYPT_SUCCESS(BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0));
+			std::vector<unsigned char> chunk(64 * 1024);
+			while (ok)
+			{
+				DWORD read = 0;
+				if (!ReadFile(file, chunk.data(), static_cast<DWORD>(chunk.size()), &read, nullptr))
+				{
+					ok = false;
+					break;
+				}
+				if (read == 0)
+				{
+					break;
+				}
+				ok = BCRYPT_SUCCESS(BCryptHashData(hash, chunk.data(), read, 0));
+			}
+			ok = ok && BCRYPT_SUCCESS(BCryptFinishHash(hash, digest, sizeof(digest), 0));
+			if (hash)
+			{
+				BCryptDestroyHash(hash);
+			}
+			if (algorithm)
+			{
+				BCryptCloseAlgorithmProvider(algorithm, 0);
+			}
+			CloseHandle(file);
+			if (!ok)
 			{
 				return {};
 			}
-			const std::size_t close = json.find('"', open + 1);
-			return close == std::string::npos ? std::string() : json.substr(open + 1, close - open - 1);
+			static const char hex[] = "0123456789abcdef";
+			std::string out;
+			for (const unsigned char byte : digest)
+			{
+				out += hex[byte >> 4];
+				out += hex[byte & 15];
+			}
+			return out;
 		}
 
 		// Release assets are served from github.com and, after GitHub's
@@ -526,7 +640,7 @@ namespace update
 			}
 			if (!MoveFileExW(staged.c_str(), live.c_str(), MOVEFILE_REPLACE_EXISTING))
 			{
-				MoveFileExW(parked.c_str(), live.c_str(), MOVEFILE_REPLACE_EXISTING);  // put it back
+				MoveFileExW(parked.c_str(), live.c_str(), MOVEFILE_REPLACE_EXISTING);
 				return false;
 			}
 			return true;
@@ -543,8 +657,10 @@ namespace update
 				return L"could not read the release";
 			}
 
-			const std::string exeUrl = assetUrl(body, "T7PatchSettings.exe");
-			const std::string dllUrl = assetUrl(body, "T7Patch.dll");
+			const Asset exe = findAsset(body, "T7PatchSettings.exe");
+			const Asset dll = findAsset(body, "T7Patch.dll");
+			const std::string& exeUrl = exe.url;
+			const std::string& dllUrl = dll.url;
 			if (exeUrl.empty() || dllUrl.empty())
 			{
 				return L"that release has no loose binaries to install";
@@ -565,6 +681,19 @@ namespace update
 			{
 				discardStaged();
 				return L"the download did not finish";
+			}
+			// GitHub records a SHA-256 for every asset uploaded since mid-2025;
+			// when it has one, the bytes must match it exactly, so a truncated
+			// or altered download cannot pass for the release. Older releases
+			// have none, and fall back to the shape check alone.
+			const auto matches = [](const Asset& asset, const std::wstring& staged)
+			{
+				return asset.sha256.empty() || sha256Of(staged) == asset.sha256;
+			};
+			if (!matches(exe, stagedExe) || !matches(dll, stagedDll))
+			{
+				discardStaged();
+				return L"the download does not match the release's checksum";
 			}
 			if (!isValidStagedBinary(stagedExe, false) || !isValidStagedBinary(stagedDll, true))
 			{

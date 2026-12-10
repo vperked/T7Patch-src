@@ -63,6 +63,9 @@ public:
 	static bool IsBadReadPtr(void* p);
 	static const char* GetUsernamePtr(INT64 a);
 	static const char* GetUsernameXUIDPtr(INT64 a, INT64 b);
+	// Saves what a Steam interface slot holds, so a detour can call through
+	// to it. Every slot is recorded before any is swapped (see install()).
+	static void RecordSteamAPIPointer(__int64 hLibrary, int vPointerIndex, void* CallFuncReplace);
 	static void SwapSteamAPIPointer(__int64 hLibrary, int vPointerIndex, void* CallFuncReplace);
 	// Puts back what SwapSteamAPIPointer replaced. The saved original stays
 	// in SteamHAPIHooks, so a detour still running on another thread keeps

@@ -88,6 +88,59 @@ namespace cfg
 			return buffer;
 		}
 
+		// Every Steam library folder, from steamapps\libraryfolders.vdf: the game
+		// is often installed on another drive than Steam itself. The file is
+		// Valve's KeyValues text, where each library has a line like
+		//   "path"		"D:\\SteamLibrary"
+		// with backslashes doubled.
+		std::vector<std::wstring> steamLibraries(const std::wstring& steam)
+		{
+			std::vector<std::wstring> out{ steam };
+			std::ifstream input(joinPath(steam, L"steamapps\\libraryfolders.vdf").c_str());
+			std::string line;
+			while (input && std::getline(input, line))
+			{
+				std::vector<std::string> quoted;
+				std::string current;
+				bool inside = false;
+				for (std::size_t i = 0; i < line.size(); ++i)
+				{
+					const char c = line[i];
+					if (!inside)
+					{
+						if (c == '"')
+						{
+							inside = true;
+							current.clear();
+						}
+						continue;
+					}
+					if (c == '\\' && i + 1 < line.size())
+					{
+						current += line[++i];
+					}
+					else if (c == '"')
+					{
+						inside = false;
+						quoted.push_back(current);
+					}
+					else
+					{
+						current += c;
+					}
+				}
+				if (quoted.size() == 2 && quoted[0] == "path" && !quoted[1].empty())
+				{
+					const std::wstring library = tidyPath(util::widen(quoted[1]));
+					if (std::find(out.begin(), out.end(), library) == out.end())
+					{
+						out.push_back(library);
+					}
+				}
+			}
+			return out;
+		}
+
 		std::wstring environmentPath(const wchar_t* name)
 		{
 			wchar_t buffer[MAX_PATH]{};
@@ -126,9 +179,16 @@ namespace cfg
 			if (separator != std::string::npos)
 			{
 				const std::string key = trim(line.substr(0, separator));
-				// First occurrence wins, as in the DLL's parser.
-				if (!key.empty() && indexOf(key) < 0)
+				if (!key.empty())
 				{
+					// The last occurrence wins, as in the DLL's parser, which
+					// assigns every line in turn. An earlier copy is dropped
+					// rather than kept: left in the file it would be dead, and
+					// erase() and set() only ever see the live one.
+					if (const int earlier = indexOf(key); earlier >= 0)
+					{
+						entries_.erase(entries_.begin() + earlier);
+					}
 					entry.key = key;
 					entry.value = line.substr(separator + 1);
 				}
@@ -257,41 +317,108 @@ namespace cfg
 			return explicitPath;
 		}
 
+		const std::wstring game = L"steamapps\\common\\Call of Duty Black Ops III";
 		std::vector<std::wstring> candidates;
 		if (const std::wstring directory = util::parentOf(util::exePath()); !directory.empty())
 		{
-			candidates.push_back(joinPath(directory, kConfigName));
+			candidates.push_back(directory);
 		}
 		if (const std::wstring steam = registryString(HKEY_CURRENT_USER,
 			L"Software\\Valve\\Steam", L"SteamPath"); !steam.empty())
 		{
-			candidates.push_back(joinPath(steam,
-				L"steamapps\\common\\Call of Duty Black Ops III\\" + std::wstring(kConfigName)));
+			for (const std::wstring& library : steamLibraries(tidyPath(steam)))
+			{
+				candidates.push_back(joinPath(library, game));
+			}
 		}
 		for (const wchar_t* variable : { L"ProgramFiles(x86)", L"ProgramFiles" })
 		{
 			if (const std::wstring base = environmentPath(variable); !base.empty())
 			{
-				candidates.push_back(joinPath(base,
-					L"Steam\\steamapps\\common\\Call of Duty Black Ops III\\" +
-					std::wstring(kConfigName)));
+				candidates.push_back(joinPath(base, L"Steam\\" + game));
 			}
 		}
 
 		for (const std::wstring& candidate : candidates)
 		{
-			if (util::fileExists(candidate))
+			if (util::fileExists(joinPath(candidate, kConfigName)))
 			{
-				return tidyPath(candidate);
+				return tidyPath(joinPath(candidate, kConfigName));
 			}
 		}
-		// Nothing on disk: offer the likeliest location so Save has somewhere
-		// to go, and let the window show which one it picked.
-		if (candidates.size() > 1)
+		// No config yet: put it where the game actually is, because that is
+		// the only place the patch reads it from.
+		for (const std::wstring& candidate : candidates)
 		{
-			return tidyPath(candidates[1]);
+			if (util::fileExists(joinPath(candidate, L"BlackOps3.exe")))
+			{
+				return tidyPath(joinPath(candidate, kConfigName));
+			}
 		}
-		return tidyPath(candidates.empty() ? std::wstring(kConfigName) : candidates[0]);
+		// No game found either: next to this program, which is where the
+		// release zip tells people to put it (the game folder).
+		return tidyPath(candidates.empty() ? std::wstring(kConfigName)
+			: joinPath(candidates[0], kConfigName));
+	}
+
+	std::vector<std::wstring> newLinesOf(const std::wstring& path, std::uint64_t& offset)
+	{
+		std::vector<std::wstring> out;
+		std::ifstream input(path.c_str(), std::ios::binary);
+		if (!input.is_open())
+		{
+			offset = 0;   // gone: a new file starts from its beginning
+			return out;
+		}
+		input.seekg(0, std::ios::end);
+		const std::uint64_t size = static_cast<std::uint64_t>(input.tellg());
+		if (size < offset)
+		{
+			offset = 0;   // truncated or replaced: read the new one from the top
+		}
+		if (size == offset)
+		{
+			return out;
+		}
+		input.seekg(static_cast<std::streamoff>(offset));
+		std::string chunk(static_cast<std::size_t>(size - offset), '\0');
+		input.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+		chunk.resize(static_cast<std::size_t>(input.gcount()));
+
+		// Only whole lines: a line the patch is still writing is picked up,
+		// complete, on the next call.
+		const std::size_t end = chunk.rfind('\n');
+		if (end == std::string::npos)
+		{
+			return out;
+		}
+		offset += end + 1;
+		std::size_t start = 0;
+		while (start <= end)
+		{
+			const std::size_t stop = chunk.find('\n', start);
+			std::string line = chunk.substr(start, stop - start);
+			start = stop + 1;
+			while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			{
+				line.pop_back();
+			}
+			if (!line.empty())
+			{
+				out.push_back(util::widen(line));
+			}
+		}
+		return out;
+	}
+
+	std::uint64_t sizeOf(const std::wstring& path)
+	{
+		WIN32_FILE_ATTRIBUTE_DATA data{};
+		if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
+		{
+			return 0;
+		}
+		return (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
 	}
 
 	std::wstring lastLineOf(const std::wstring& path)

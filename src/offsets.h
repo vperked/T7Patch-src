@@ -6,9 +6,7 @@
 #define REBASE(x) OFFSET(x)
 #define EXPORT extern "C" __declspec(dllexport)
 
-// Lobby-message package keys. These used to be routed through runtime-assigned
-// string pointers (SD/SS macros); a plain literal is equivalent and cannot be
-// read before install() runs.
+// Lobby-message package keys.
 #define STR(x) #x
 
 typedef bool(__fastcall* tReadP2PPacket)(uintptr_t thisptr, void* pub_dest, unsigned int cub_dest, unsigned int* cub_msg_size, unsigned __int64* steam_id_remote, int n_channel);
@@ -47,9 +45,8 @@ typedef bool(__fastcall* tReadP2PPacket)(uintptr_t thisptr, void* pub_dest, unsi
 #define PTR_MSG_ReadData REBASE(0x20FD0B0)
 // LobbyMsgRW_PrepReadData(LobbyMsg*, data, len): MSG_InitReadOnly, set cursize,
 // tail-jump into LobbyMsgRW_PrepReadMsg (0x1EEB8D0). Sep live RVA 0x1EE9E30.
-// This used to be 0x1EEA150, which is the `call` to it 0x20 bytes into
-// LobbyMsg_HandleIM (0x1EEA130): calling that ran HandleIM's tail on a foreign
-// stack frame and crashed reading "nonce" from a msg_t with no buffer.
+// Not 0x1EEA150: that is the `call` to it 0x20 bytes into LobbyMsg_HandleIM
+// (0x1EEA130), and calling it runs HandleIM's tail on a foreign stack frame.
 #define PTR_LobbyMsgRW_PrepReadData REBASE(0x1EEA4F0)
 #define PTR_LobbyMsgRW_PackageFloat REBASE(0x1EEA390)
 #define PTR_I_stricmp REBASE(0x227CB20)
@@ -127,14 +124,12 @@ inline auto LiveInvites_SendJoinInfo = reinterpret_cast<__int64(__fastcall*)(uns
 inline auto Loot_BuyCrate = reinterpret_cast<bool(__fastcall*)(int controllerIndex, int crateType, unsigned int currencyType)>REBASE(0x1E760B0);
 inline auto Loot_SpendVials = reinterpret_cast<bool(__fastcall*)(unsigned int controllerIndex, int vialCount)>REBASE(0x1E77490);
 
-// ---------------------------------------------------------------------------
 // Stats management (LiveStats / DDL / LiveStorage)
 //
 // Addresses taken from Scroptss/T7-Offsets (Offsets.h + Offsets.cpp) and
 // rewritten in this file's REBASE style. Signatures are kept as that header
 // reverses them; the opaque DDLState/DDLContext pointers come from structs.h
 // and are never dereferenced here. Only the entries this patch calls are kept.
-// ---------------------------------------------------------------------------
 
 // Session mode. Every stats key is looked up per mode, so the setters below
 // need the current one. GetMode returns eModes, which is a plain int here
@@ -146,7 +141,6 @@ inline auto LiveStats_Core_GetRootDDLState = reinterpret_cast<DDLState* (__fastc
 inline auto LiveStats_Core_GetDDLContext = reinterpret_cast<DDLContext* (__fastcall*)(unsigned int controllerIndex, int mode)>REBASE(0x1E9D290);
 inline auto LiveStats_Core_GetStableDDLContext = reinterpret_cast<DDLContext* (__fastcall*)(unsigned int controllerIndex, int mode)>REBASE(0x1E9D360);
 
-// Stat write by key.
 inline auto LiveStats_SetStatByKey = reinterpret_cast<bool(__fastcall*)(int mode, ControllerIndex_t controllerIndex, int keyIndex, int value)>REBASE(0x1E99B80);
 
 // Persisting the stats buffer back to Demonware.

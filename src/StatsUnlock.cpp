@@ -6,6 +6,7 @@
 #include "StatsPathCheck.h"
 
 #include <atomic>
+#include <deque>
 #include <vector>
 
 // The DDL write API, recovered from the game's own code. Reading, writing and
@@ -34,40 +35,24 @@ namespace
 	using stats_check::SchemaTables;
 	using stats_check::trimmed;
 
-	// Written by SetSelection on the config thread.
-	SRWLOCK g_selectionLock = SRWLOCK_INIT;
-	stats_unlock::Selection g_selection;
-	// Raised by SetSelection, so DrainPending - called from a hook on every UI
-	// string - re-reads g_selection only after it changed instead of locking
-	// and copying it (custom string included) on every call.
-	std::atomic<bool> g_selectionChanged{ true };
+	// Requests queued by the config thread, taken by the game thread. A
+	// handful at most: each settings-window press adds one.
+	SRWLOCK g_queueLock = SRWLOCK_INIT;
+	std::deque<stats_unlock::Selection> g_queue;
+	// Lets DrainPending - called from a hook on every UI string - skip the
+	// lock while nothing is queued.
+	std::atomic<bool> g_queued{ false };
+	constexpr std::size_t kMaxQueued = 16;
 
-	std::atomic<bool> g_pending{ false };
-	// Forces the next request to write even if it matches the last one.
-	std::atomic<bool> g_force{ false };
-	// The game thread's copy of the selection, and what the last successful
-	// write carried out. Touched only by DrainPending (the game thread), so
-	// they need no lock.
+	// The request being worked on. Touched only by DrainPending (the game
+	// thread), so it needs no lock.
+	bool g_hasCurrent = false;
 	stats_unlock::Selection g_current;
-	bool g_hasWritten = false;
-	stats_unlock::Selection g_lastWritten;
-	stats_ddl::Tree g_lastWrittenTree = stats_ddl::Tree::Auto;
-
-	// The latest selection, re-read only when SetSelection has changed it.
-	const stats_unlock::Selection& currentSelection()
-	{
-		if (g_selectionChanged.exchange(false, std::memory_order_acq_rel))
-		{
-			const t7::SharedLock lock(g_selectionLock);
-			g_current = g_selection;
-		}
-		return g_current;
-	}
 
 	// The stats tree does not exist until the player is actually in a mode, so
 	// a queued write keeps trying, once a second, rather than failing once.
-	std::atomic<unsigned> g_attempts{ 0 };
-	std::atomic<unsigned long long> g_nextAttemptTick{ 0 };
+	unsigned g_attempts = 0;
+	unsigned long long g_nextAttemptTick = 0;
 	constexpr unsigned kMaxAttempts = 180;
 	constexpr unsigned long long kRetryIntervalMs = 1000;
 	// The report goes to disk too because the settings window reads it back
@@ -75,9 +60,10 @@ namespace
 	// window expects a new line for every write it asks for. So outcomes are
 	// always logged, as is the first status of each request; only a status
 	// repeated while one request retries is held back, which keeps the once-a-
-	// second "waiting for the stats tree" from filling the log.
-	t7::StatusReport g_report{ "not run yet", "unlocks: " };
-	std::atomic<bool> g_freshRequest{ false };
+	// second "waiting for the stats tree" from filling the log. Every line
+	// starts "unlocks: " so the window can tell them from other features'.
+	t7::StatusReport g_report{ "not run yet", "unlocks: ", "unlocks: " };
+	bool g_freshRequest = false;
 
 	enum class Report
 	{
@@ -87,7 +73,8 @@ namespace
 
 	void setReport(const std::string& text, Report kind = Report::Outcome)
 	{
-		const bool fresh = g_freshRequest.exchange(false, std::memory_order_acq_rel);
+		const bool fresh = g_freshRequest;
+		g_freshRequest = false;
 		if (kind == Report::Outcome || fresh)
 		{
 			g_report.announce(text);
@@ -181,9 +168,7 @@ namespace
 				// Through writeLeaf, not stats_ddl::WriteUInt: the frontend may read
 				// the stable context rather than the writer's one, so a custom
 				// entry has to reach both copies for the same reason the
-				// categories do. Writing only the live context left every
-				// stat edit, rank set, calling card and divinium write showing
-				// the old value in a menu that had read the other copy.
+				// categories do.
 				writeLeaf(target, cursor, static_cast<int>(value));
 				++writes;
 				--budget;
@@ -238,6 +223,8 @@ namespace
 		std::string firstBadEntry;
 		std::string firstEmptyEntry;
 		int emptyEntries = 0;
+		// Entries tagged for another tree, skipped on purpose.
+		int otherTree = 0;
 	};
 
 	CustomOutcome applyCustom(const WriteTarget& target, void* root, const std::string& spec,
@@ -251,9 +238,23 @@ namespace
 		while (start <= spec.size())
 		{
 			const auto end = spec.find_first_of(";,", start);
-			const std::string entry = trimmed(
+			const std::string written = trimmed(
 				spec.substr(start, end == std::string::npos ? std::string::npos : end - start));
 			start = (end == std::string::npos) ? spec.size() + 1 : end + 1;
+			if (written.empty())
+			{
+				continue;
+			}
+
+			// `mp:...` and friends go only into their own tree. A tree that was
+			// not recognised (Auto) cannot be told apart, so it gets none of them.
+			std::string entry;
+			const std::string tag = stats_check::SplitTreeTag(written, entry);
+			if (!tag.empty() && tag != stats_ddl::TreeName(tree))
+			{
+				++outcome.otherTree;
+				continue;
+			}
 			if (entry.empty())
 			{
 				continue;
@@ -324,7 +325,6 @@ namespace
 		return outcome;
 	}
 
-	// ------------------------------------------------------------------
 	// The categories that are written as paths
 	//
 	// Camos and campaign missions are reached by path rather than by a walk
@@ -335,7 +335,6 @@ namespace
 	// Each tree is given only the paths it actually has. A path the tree does
 	// not have would come back as a refused entry and be reported as a mistake
 	// in the user's own list, which it is not.
-	// ------------------------------------------------------------------
 
 	// Camo progress. The camos that come with weapon level are the `levels`
 	// category; gold comes off each weapon's own camo challenges, and diamond
@@ -436,14 +435,28 @@ namespace
 	}
 
 	// Proves the API shape before 256 writes go through it. Writes the live
-	// context only.
-	bool verifyRoundTrip(void* context, Cursor& itemArray)
+	// context only, and only a value the write is about to put there anyway:
+	// with `items` off it just reads, so a levels-only or pro-only write never
+	// marks itemstats[0] as bought.
+	bool verifyRoundTrip(void* context, Cursor& itemArray, bool writeProbe)
 	{
 		Cursor leaf;
 		if (!walkIndexedMember(itemArray.get(), leaf, 0, stats_paths::itemPurchased))
 		{
 			setReport("itemstats[0] has no purchased member - nothing written");
 			return false;
+		}
+		if (!writeProbe)
+		{
+			// The walk itself is the check; the read proves the accessor works.
+			const unsigned int current = stats_ddl::ReadUInt(leaf.get(), context);
+			if (current > 1)
+			{
+				setReport("itemstats[0]/purchased read back as something other than 0 or 1 - "
+					"stopping before writing anything");
+				return false;
+			}
+			return true;
 		}
 		stats_ddl::WriteUInt(leaf.get(), context, 1);
 
@@ -526,7 +539,7 @@ namespace
 
 		// Only verifiable when items are in play; the check writes
 		// itemstats[0]/purchased and reads it back.
-		if (wantItemArray && !verifyRoundTrip(context, itemArray))
+		if (wantItemArray && !verifyRoundTrip(context, itemArray, chosen.items))
 		{
 			return Attempt::Retry;
 		}
@@ -571,6 +584,7 @@ namespace
 
 		// The unlock bitfields at the root: 32 bytes of flags, plus music.
 		int bits = 0;
+		int music = 0;
 		for (int index = 0; index < 32; ++index)
 		{
 			Cursor leaf;
@@ -582,6 +596,7 @@ namespace
 			if (chosen.music && walkElement(root, leaf, stats_paths::musicUnlocks, index))
 			{
 				writeLeaf(target, leaf, 1);
+				++music;
 			}
 		}
 
@@ -626,16 +641,24 @@ namespace
 				custom.emptyEntries, custom.emptyEntries == 1 ? "y" : "ies",
 				custom.firstEmptyEntry.c_str());
 		}
+		// Entries kept for another tree (the career stats are multiplayer
+		// indices, say) are said in passing: skipping them is correct.
+		char otherNote[96]{};
+		if (custom.otherTree > 0)
+		{
+			snprintf(otherNote, sizeof(otherNote), ", %d entr%s for another tree left alone",
+				custom.otherTree, custom.otherTree == 1 ? "y" : "ies");
+		}
 		snprintf(message, sizeof(message),
-			"%s mode %d (%s tree): %d purchased, %d at level %d, %d pro flags, %d unlock bytes%s, "
-			"%d custom writes%s%s%s%s%s",
+			"%s mode %d (%s tree): %d purchased, %d at level %d, %d pro flags, %d unlock bytes, "
+			"%d music%s, %d custom writes%s%s%s%s%s%s",
 			slot.rootSource, mode, stats_ddl::TreeName(tree), items, levels, chosen.weaponLevel,
-			pros, bits, categoryNote, custom.writes,
+			pros, bits, music, categoryNote, custom.writes, otherNote,
 			target.stable ? " (both contexts)" : "",
 			custom.firstBadEntry.empty() ? "" : ". Rejected: ",
 			custom.firstBadEntry.c_str(),
 			emptyNote, treeNote);
-		const bool wrote = items > 0 || levels > 0 || pros > 0 || bits > 0 ||
+		const bool wrote = items > 0 || levels > 0 || pros > 0 || bits > 0 || music > 0 ||
 			camos.writes > 0 || missions.writes > 0 || blackmarket.writes > 0 ||
 			custom.writes > 0;
 
@@ -655,84 +678,70 @@ namespace
 
 namespace stats_unlock
 {
-	void SetSelection(const Selection& chosen)
+	void Request(const Selection& selection)
 	{
-		const t7::ExclusiveLock lock(g_selectionLock);
-		g_selection = chosen;
-		g_selectionChanged.store(true, std::memory_order_release);
-	}
-
-	void Request(bool force)
-	{
-		if (force)
+		const t7::ExclusiveLock lock(g_queueLock);
+		if (g_queue.size() >= kMaxQueued)
 		{
-			g_force.store(true, std::memory_order_release);
+			// Something is pressing faster than the game can write; the oldest
+			// request is the one nobody is waiting on any more.
+			g_queue.pop_front();
 		}
-		// A new request gets the full retry budget; a leftover count from an
-		// earlier one must not make it give up early.
-		g_attempts.store(0, std::memory_order_release);
-		g_nextAttemptTick.store(0, std::memory_order_release);
-		// Every request gets at least one log line, even one that only
-		// repeats the last status, so the settings window always hears back.
-		g_freshRequest.store(true, std::memory_order_release);
-		g_pending.store(true, std::memory_order_release);
+		g_queue.push_back(selection);
+		g_queued.store(true, std::memory_order_release);
 	}
 
 	void DrainPending()
 	{
-		if (!g_pending.load(std::memory_order_acquire))
+		if (!g_hasCurrent)
 		{
-			return;
-		}
-
-		const Selection& chosen = currentSelection();
-		const stats_ddl::Tree want = stats_ddl::TargetTree().load();
-		if (g_force.load(std::memory_order_acquire))
-		{
-			g_hasWritten = false;
-		}
-
-		// The config is re-read (and this requested again) on every edit, so a
-		// request identical to the last write is not repeated: that would write and
-		// upload again for every unrelated setting change. Anything different, or a
-		// fresh "unlock profile", writes again - and a skip says so.
-		if (g_hasWritten && g_lastWrittenTree == want && chosen == g_lastWritten)
-		{
-			g_pending.store(false, std::memory_order_release);
-			setReport("nothing new to write: these settings were already written this session "
-				"(change an entry, or switch unlock profile off and on, to write again)");
-			return;
+			if (!g_queued.load(std::memory_order_acquire))
+			{
+				return;
+			}
+			const t7::ExclusiveLock lock(g_queueLock);
+			if (g_queue.empty())
+			{
+				g_queued.store(false, std::memory_order_release);
+				return;
+			}
+			g_current = std::move(g_queue.front());
+			g_queue.pop_front();
+			g_queued.store(!g_queue.empty(), std::memory_order_release);
+			g_hasCurrent = true;
+			// A new request gets the full retry budget, and at least one log
+			// line even if it only repeats the last status, so the settings
+			// window always hears back.
+			g_attempts = 0;
+			g_nextAttemptTick = 0;
+			g_freshRequest = true;
 		}
 
 		// This runs from a hook that fires constantly, so attempts are spaced
 		// out and capped.
 		const unsigned long long now = GetTickCount64();
-		if (now < g_nextAttemptTick.load(std::memory_order_acquire))
+		if (now < g_nextAttemptTick)
 		{
 			return;
 		}
-		g_nextAttemptTick.store(now + kRetryIntervalMs, std::memory_order_release);
+		g_nextAttemptTick = now + kRetryIntervalMs;
 
-		const Attempt attempt = applyUnlocks(chosen, want);
-		if (attempt != Attempt::Retry)
+		if (g_current.empty())
 		{
-			// Only a real write is remembered, so a request that wrote nothing
-			// is evaluated afresh the next time it is made.
-			if (attempt == Attempt::Wrote)
-			{
-				g_lastWritten = chosen;
-				g_lastWrittenTree = want;
-				g_hasWritten = true;
-			}
-			g_force.store(false, std::memory_order_release);
-			g_pending.store(false, std::memory_order_release);
+			g_hasCurrent = false;
+			setReport("nothing was selected, so nothing was written");
 			return;
 		}
 
-		if (g_attempts.fetch_add(1, std::memory_order_acq_rel) + 1 >= kMaxAttempts)
+		if (applyUnlocks(g_current, g_current.tree) != Attempt::Retry)
 		{
-			g_pending.store(false, std::memory_order_release);
-			g_force.store(false, std::memory_order_release);
+			g_hasCurrent = false;
+			return;
+		}
+
+		if (++g_attempts >= kMaxAttempts)
+		{
+			g_hasCurrent = false;
 			char message[160]{};
 			snprintf(message, sizeof(message),
 				"gave up after %u attempts - the stats tree never appeared",

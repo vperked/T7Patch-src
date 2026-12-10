@@ -80,9 +80,7 @@ namespace
 	// Every stat the editor writes lands in a `statvalue` member, which the
 	// baked schema records as a 32-bit uint (src/StatsSchema.h). That is the
 	// ceiling when the game itself has no tighter one, and it is also why the
-	// boxes cannot go through `long`: on Windows that is 32 bits signed, so
-	// wcstol saturated anything above 2147483647 and wrote the saturated
-	// number without saying so.
+	// boxes cannot go through `long` (32 bits signed on Windows).
 	constexpr unsigned long long kStatValueMax = 4294967295ull;
 	// The game's own progression caps, shown in the hint and enforced on Apply.
 	// Prestige 11 is Prestige Master. Per-mode level limits are in LevelTable.
@@ -249,7 +247,6 @@ namespace
 		IdStatRow,     // + row offset, see kStatRowBase
 	};
 
-	// Row widgets get consecutive ids from here.
 	constexpr int kStatRowBase = 1000;
 	// Map picker rows and the six per-map stats, on the Maps tab.
 	constexpr int kMapRowBase = 2000;
@@ -296,7 +293,6 @@ namespace
 		SYSTEMTIME at{};
 	};
 
-	// ---------------------------------------------------------------------
 	// Per-map zombies stats
 	//
 	// playerstatsbymap[map]/stats[stat]/statvalue, where both indices come
@@ -306,7 +302,6 @@ namespace
 	//
 	// The friendly names are what players call the maps and are what the
 	// window shows; the raw zm_ names tie each row to its maps_e entry.
-	// ---------------------------------------------------------------------
 	struct ZmMap
 	{
 		const char* id;
@@ -429,17 +424,20 @@ namespace
 		bool writeBits = true;
 		bool writeMusic = true;
 		// Both off by default: they reach much further into the tree than the
-		// categories above, and neither is part of what Unlock All used to mean.
+		// categories above.
 		bool writeCamos = false;
 		bool writeMissions = false;
-		// Black market cosmetics (unlock_blackmarket).
-		bool writeMarket = false;
+		// Black market cosmetics (unlock_blackmarket). On, like the patch's
+		// own default for a config without the key.
+		bool writeMarket = true;
 		// Faked career counters, also through unlock_custom.
 		bool fakeHistory = false;
 
 		std::wstring patchDll;
 		inject::Status patch;
 		bool injecting = false;
+		// Close was asked for while injecting; done once it finishes.
+		bool closeWhenInjected = false;
 		// The injection in flight is replacing a patch already running.
 		bool replacing = false;
 		Stopwatch injectWatch;   // spans startInjection -> WM_INJECT_DONE
@@ -494,7 +492,12 @@ namespace
 		// write that produces no line within a few seconds did not happen.
 		bool writeWatchArmed = false;
 		Stopwatch writeWatch;
-		std::wstring writeWatchLog;
+		// Answers read from the log so far; the watchdog compares counts, so
+		// two identical answers in a row still count as an answer.
+		unsigned long long unlockLogLines = 0;
+		unsigned long long writeWatchLines = 0;
+		// How far into the log has been read.
+		std::uint64_t unlockLogOffset = 0;
 		std::uint64_t unlockLogStamp = 0;
 		std::wstring unlockLogPath;
 
@@ -544,9 +547,7 @@ namespace
 		return out;
 	}
 
-	// ---------------------------------------------------------------------
 	// Fonts and layout
-	// ---------------------------------------------------------------------
 	HFONT createFont(int points, int weight)
 	{
 		LOGFONTW desc{};
@@ -698,7 +699,6 @@ namespace
 		return out;
 	}
 
-	// ---------------------------------------------------------------------
 	// The stats most people actually want, in plain words
 	//
 	// The engine's own names are what the list holds - `plevel` is prestige,
@@ -709,7 +709,7 @@ namespace
 	//
 	// With the search box empty this is the whole list. Type anything and
 	// the full table comes back.
-	// ---------------------------------------------------------------------
+	//
 	// `lowest`/`highest` are enforced on Apply and are what the hint prints,
 	// so the number on screen and the number allowed cannot drift apart.
 	// `note` is for anything a range cannot say, like the unit.
@@ -962,7 +962,6 @@ namespace
 			box.writeRows[i] = makeRect(kMargin, writeTops[i], 496, writeTops[i] + 20);
 		}
 
-		// A rule under the write list, above the profile write button.
 		box.actionRule = makeRect(kMargin, 460, kRight, 461);
 
 		// Factory: what it does, how to use it, then the one count and its buttons.
@@ -1179,14 +1178,12 @@ namespace
 		return nullptr;
 	}
 
-	// ---------------------------------------------------------------------
 	// The activity box
 	//
 	// Every action the window performs lands here: what it was, whether it
 	// worked, how long it took, and the reason when it did not. One line per
 	// entry, newest at the bottom, scrollable with the wheel. The box is on
 	// every tab, so a result is never hidden behind the tab you are not on.
-	// ---------------------------------------------------------------------
 	void append(const std::wstring& text, Result result, bool timed, unsigned ms)
 	{
 		Activity entry;
@@ -1236,9 +1233,7 @@ namespace
 		append(text, Result::Ok, false, 0);
 	}
 
-	// ---------------------------------------------------------------------
 	// Updates (the check and the install live in gui/update.cpp)
-	// ---------------------------------------------------------------------
 	void openReleasePage()
 	{
 		const std::wstring url = ui.updateUrl.empty() ? update::kReleasesPage : ui.updateUrl;
@@ -1246,19 +1241,13 @@ namespace
 		noteInfo(L"Opened the download page in your browser.");
 	}
 
-	// ---------------------------------------------------------------------
 	// Black market: the old calling card entries
 	//
-	// The window used to drive calling cards through unlock_custom, because
-	// the patch had no key for them. It has one now - unlock_blackmarket,
-	// which covers these two arrays plus the paintshop layer count and the
-	// clan tag features - so the switch is an ordinary category flag and
-	// these four entries are only read, never written: a config saved by an
-	// older build turns the new flag on, and the next save drops them.
+	// unlock_blackmarket covers these two arrays, so these four legacy
+	// unlock_custom entries are never written: the next save drops them.
 	//
 	// Everything else in unlock_custom is the user's own (the stats editor
 	// appends there too), so a save removes exactly these four.
-	// ---------------------------------------------------------------------
 	const char* const kCardEntries[] = {
 		"emblemstats/icons[*]/unlocked=1",
 		"emblemstats/icons[*]/purchased=1",
@@ -1342,7 +1331,6 @@ namespace
 
 
 
-	// ---------------------------------------------------------------------
 	// Faked career stats
 	//
 	// Unlock All on its own leaves a profile that owns everything and has
@@ -1358,7 +1346,6 @@ namespace
 	// alone so nothing is left half-completed. accuracy[0] is skipped too -
 	// its scale is not documented anywhere in the tree, and a wrong one is
 	// more obvious than a missing one.
-	// ---------------------------------------------------------------------
 	enum HistoryStat
 	{
 		StatAssists = 25, StatCaptures = 36, StatCareerScore = 37,
@@ -1389,8 +1376,15 @@ namespace
 		return "playerstatslist[" + std::to_string(index) + "]/statvalue";
 	}
 
-	// "<statPath>=" for each faked counter. Built once: the unsaved-changes
-	// check tests every unlock_custom entry against all of them each tick.
+	// The career counters are multiplayer playerstatslist indices, and the
+	// same index is a different stat in the zombies and campaign trees. So
+	// every one goes out tagged `mp:`, which the patch writes into the
+	// multiplayer tree only, whichever tree the rest of the write lands in.
+	constexpr const char* kHistoryTag = "mp:";
+
+	// "<statPath>=" for each faked counter, untagged. Built once: the
+	// unsaved-changes check tests every unlock_custom entry against all of
+	// them each tick.
 	const std::vector<std::string>& historyPrefixes()
 	{
 		static const std::vector<std::string> prefixes = []
@@ -1403,6 +1397,18 @@ namespace
 			return out;
 		}();
 		return prefixes;
+	}
+
+	bool startsWithAnyHistoryPrefix(const std::string& text)
+	{
+		for (const std::string& prefix : historyPrefixes())
+		{
+			if (text.compare(0, prefix.size(), prefix) == 0)
+			{
+				return true;
+			}
+		}
+		return false;
 	}
 
 	// One roll of games played, everything else derived from it.
@@ -1480,31 +1486,43 @@ namespace
 		std::string out;
 		for (const Written& written : values)
 		{
-			appendEntry(out, statPath(written.index) + "=" + std::to_string(written.value));
+			appendEntry(out, kHistoryTag + statPath(written.index) + "=" +
+				std::to_string(written.value));
 		}
 		return out;
 	}
 
+	// A career counter as this build writes it: `mp:playerstatslist[i]/...`.
 	bool isHistoryEntry(const std::string& entry)
 	{
-		for (const std::string& prefix : historyPrefixes())
+		const std::size_t tag = std::strlen(kHistoryTag);
+		return entry.compare(0, tag, kHistoryTag) == 0 &&
+			startsWithAnyHistoryPrefix(entry.substr(tag));
+	}
+
+	// Builds before the tag wrote the career untagged, and so into whatever
+	// tree the write landed in. Stat edits no longer live in unlock_custom
+	// (they go through stat_writes), so an untagged entry at one of these
+	// indices is that old career: it keeps its numbers and gains the tag.
+	std::string withHistoryTagged(const std::string& spec)
+	{
+		std::string out;
+		for (const std::string& entry : splitCustom(spec))
 		{
-			if (entry.compare(0, prefix.size(), prefix) == 0)
-			{
-				return true;
-			}
+			appendEntry(out, startsWithAnyHistoryPrefix(entry) ? kHistoryTag + entry : entry);
 		}
-		return false;
+		return out;
 	}
 
 	bool customHasHistory(const std::string& spec)
 	{
-		const std::vector<std::string> entries = splitCustom(spec);
+		const std::vector<std::string> entries = splitCustom(withHistoryTagged(spec));
 		return std::any_of(entries.begin(), entries.end(), isHistoryEntry);
 	}
 
-	std::string withHistory(const std::string& spec, bool on)
+	std::string withHistory(const std::string& raw, bool on)
 	{
+		const std::string spec = withHistoryTagged(raw);
 		// Already faked: keep the numbers, so repeated saves do not reroll a
 		// career the user has already uploaded.
 		if (on && customHasHistory(spec))
@@ -1537,11 +1555,34 @@ namespace
 		return withPath(spec, statPath(index), value);
 	}
 
+	// What builds before stat_writes left in unlock_custom from the Stats,
+	// Level and Maps tabs: `playerstatslist[N]/statvalue=` and
+	// `playerstatsbymap[M]/stats[S]/statvalue=`, untagged. They were written
+	// for one tree and replayed into whichever tree every later profile write
+	// went to, so they are dropped. Called after withHistoryTagged, which has
+	// already kept the career counters by tagging them.
+	bool isOldStatEdit(const std::string& entry)
+	{
+		const auto statvalue = [&](const char* head)
+		{
+			const std::size_t at = entry.find('=');
+			const std::string path = at == std::string::npos ? entry : trimmed(entry.substr(0, at));
+			const std::string tail = "/statvalue";
+			return path.compare(0, std::strlen(head), head) == 0 &&
+				path.size() > tail.size() &&
+				path.compare(path.size() - tail.size(), tail.size(), tail) == 0;
+		};
+		return statvalue("playerstatslist[") || statvalue("playerstatsbymap[");
+	}
+
 	// Both owned blocks in one call, in a fixed order so the file is stable.
 	std::string withExtras(const std::string& spec, bool history)
 	{
 		// The card entries go unconditionally: unlock_blackmarket owns them now.
-		return withHistory(withoutEntries(spec, isCardEntry), history);
+		const std::string tagged = withHistoryTagged(spec);
+		return withHistory(withoutEntries(tagged,
+			[](const std::string& entry) { return isCardEntry(entry) || isOldStatEdit(entry); }),
+			history);
 	}
 
 	// Switches that map straight onto a config flag, with the default the
@@ -1631,6 +1672,31 @@ namespace
 		return true;
 	}
 
+	// The patch's limits are in bytes of UTF-8 (its name buffer is 16 bytes),
+	// while an edit box counts UTF-16 characters, so an accented name can fit
+	// the box and still be cut short in the game. Checked before saving.
+	constexpr std::size_t kMaxNameBytes = 15;
+	constexpr std::size_t kMaxPasswordBytes = 1023;
+
+	// Empty when the name and password fit; otherwise what to tell the user.
+	std::wstring textFieldProblem()
+	{
+		const std::size_t nameBytes = narrow(fieldText(ui.nameField)).size();
+		if (nameBytes > kMaxNameBytes)
+		{
+			return L"the name is " + std::to_wstring(nameBytes) + L" bytes and the game holds " +
+				std::to_wstring(kMaxNameBytes) + L" — accented and other non-English letters "
+				L"take two or more each.";
+		}
+		const std::size_t passwordBytes = narrow(fieldText(ui.passwordField)).size();
+		if (passwordBytes > kMaxPasswordBytes)
+		{
+			return L"the password is " + std::to_wstring(passwordBytes) + L" bytes; " +
+				std::to_wstring(kMaxPasswordBytes) + L" is the most the patch reads.";
+		}
+		return {};
+	}
+
 	bool writeEverything()
 	{
 		cfg::Config fresh;
@@ -1639,8 +1705,14 @@ namespace
 			return false;
 		}
 
+		// An empty box means "no custom name": the key goes, and the patch and
+		// this window both fall back to the default.
 		const std::string name = narrow(fieldText(ui.nameField));
-		if (!name.empty())
+		if (name.empty())
+		{
+			fresh.erase("playername");
+		}
+		else
 		{
 			fresh.set("playername", name);
 		}
@@ -1698,6 +1770,33 @@ namespace
 		const Stopwatch watch;
 		const bool textDirty = textFieldsDirty();
 
+		// Switches the user has flipped but not saved survive the reload, the
+		// same way typed text does: a hand edit to the file, or a write the
+		// window made itself from another tab, must not quietly undo them.
+		struct Kept
+		{
+			bool Ui::*value;
+			bool mine;
+		};
+		std::vector<Kept> kept;
+		const auto keepIfChanged = [&](const FlagSwitch& flag)
+		{
+			if (ui.*flag.value != ui.config.flag(flag.key, flag.fallback))
+			{
+				kept.push_back({ flag.value, ui.*flag.value });
+			}
+		};
+		for (const FlagSwitch& flag : kOptionFlags)
+		{
+			keepIfChanged(flag);
+		}
+		for (const FlagSwitch& flag : kCategoryFlags)
+		{
+			keepIfChanged(flag);
+		}
+		const bool historyChanged = ui.fakeHistory != customHasHistory(ui.config.get("unlock_custom"));
+		const bool history = ui.fakeHistory;
+
 		cfg::Config fresh;
 		if (!fresh.load(ui.config.path()))
 		{
@@ -1705,16 +1804,25 @@ namespace
 		}
 		ui.config = std::move(fresh);
 		adoptConfig();
+		for (const Kept& keep : kept)
+		{
+			ui.*keep.value = keep.mine;
+		}
+		if (historyChanged)
+		{
+			ui.fakeHistory = history;
+		}
 		if (!textDirty)
 		{
 			showConfigText();
 		}
-		noteOk(L"Reloaded — the settings file changed on disk.", watch);
+		noteOk(kept.empty() && !historyChanged && !textDirty
+			? L"Reloaded — the settings file changed on disk."
+			: L"Reloaded — the settings file changed on disk; your unsaved changes are kept.",
+			watch);
 	}
 
-	// ---------------------------------------------------------------------
 	// Injection
-	// ---------------------------------------------------------------------
 	DWORD WINAPI injectThread(LPVOID)
 	{
 		std::wstring message;
@@ -1835,9 +1943,8 @@ namespace
 
 	// Every feature reports into the same log, so the window sees factory
 	// spins and stats dumps on this path too - not just profile writes. They
-	// are shown as they come: running one through the unlock reduction below
-	// found none of its markers and drew "0 custom, 0 items, 0 lvl, 0 pro, 0
-	// bits" over a run that was working perfectly.
+	// are shown as they come, since the unlock reduction below would find
+	// none of its markers in them.
 	bool noteOtherFeatureLine(const std::wstring& text)
 	{
 		if (startsWith(text, L"stats dump: "))
@@ -1887,10 +1994,12 @@ namespace
 	}
 
 	// The patch reports one long line into its log, and the part that says
-	// whether the write landed sits at the very end - exactly the part the
-	// box was cutting off. Reduce it to a verdict and the counts, and let
-	// the dot carry pass or fail.
-	void notePatchLine(const std::wstring& raw)
+	// whether the write landed sits at the very end, past what the box can
+	// show. Reduce it to a verdict and the counts, and let
+	// the dot carry pass or fail. Returns true when the line answers
+	// something the window asked for (a write, a spin, a dump), which is what
+	// the watchdog waits for; network notes and the like do not count.
+	bool notePatchLine(const std::wstring& raw)
 	{
 		std::wstring text = raw;
 		if (!text.empty() && text.front() == L'[')
@@ -1902,45 +2011,83 @@ namespace
 			}
 		}
 
-		if (noteOtherFeatureLine(text))
+		// Lines from the protection side: worth seeing, never a verdict on a
+		// write.
+		if (startsWith(text, L"network: ") || startsWith(text, L"ip privacy: "))
 		{
-			return;
+			noteInfo(text);
+			return false;
+		}
+		if (startsWith(text, L"patch: "))
+		{
+			noteFail(L"Patch: " + text.substr(7));   // it did not start
+			return false;
 		}
 
-		// Which tree it resolved to, from "(zm tree)".
-		std::wstring where;
-		if (const std::size_t at = text.find(L" tree)"); at != std::wstring::npos)
+		if (noteOtherFeatureLine(text))
 		{
-			const std::size_t open = text.rfind(L'(', at);
-			if (open != std::wstring::npos)
-			{
-				where = text.substr(open + 1, at - open - 1) + L": ";
-			}
+			return true;
+		}
+
+		// Profile writes. Builds before 3.27 had no prefix.
+		if (startsWith(text, L"unlocks: "))
+		{
+			text = text.substr(9);
 		}
 
 		if (text.find(L"waiting for") != std::wstring::npos)
 		{
 			noteInfo(L"Patch: " + text);
-			return;
+			return true;
 		}
 		if (text.find(L"nothing new to write") != std::wstring::npos)
 		{
 			noteInfo(L"Patch: nothing new — these settings were already written");
-			return;
+			return true;
+		}
+
+		// Which tree it resolved to, from "(zm tree)". Only the summary of a
+		// write that reached the tree has one; everything else the writer
+		// says is a reason it stopped ("gave up after", "did not read back",
+		// "nothing was selected"), so it is shown as the failure it is.
+		const std::size_t treeAt = text.find(L" tree): ");
+		if (treeAt == std::wstring::npos)
+		{
+			noteFail(L"Patch: " + text);
+			return true;
+		}
+		std::wstring where;
+		if (const std::size_t open = text.rfind(L'(', treeAt); open != std::wstring::npos)
+		{
+			where = text.substr(open + 1, treeAt - open - 1) + L": ";
+		}
+
+		// An entry the path check refused, named after ". Rejected: ".
+		std::wstring rejected;
+		if (const std::size_t at = text.find(L". Rejected: "); at != std::wstring::npos)
+		{
+			const std::size_t from = at + 12;
+			std::size_t to = text.find(L". ", from);
+			rejected = text.substr(from, to == std::wstring::npos ? std::wstring::npos : to - from);
 		}
 
 		wchar_t line[220]{};
-		const int refused = numberBefore(text, L" custom entries wrote nothing");
+		const int refused = numberBefore(text, L" custom entries wrote nothing") +
+			numberBefore(text, L" custom entry wrote nothing");
 		if (refused > 0)
 		{
-			_snwprintf(line, 219, L"Patch: %ls%d custom entries REFUSED — the tree "
-				L"rejected the path", where.c_str(), refused);
+			_snwprintf(line, 219, L"Patch: %ls%d custom entr%ls REFUSED — the tree "
+				L"rejected the path", where.c_str(), refused, refused == 1 ? L"y" : L"ies");
 			noteFail(line);
 			if (const std::size_t at = text.find(L"first: "); at != std::wstring::npos)
 			{
 				noteInfo(L"    " + text.substr(at));
 			}
-			return;
+			if (!rejected.empty())
+			{
+				noteFail(L"    Not a valid entry: " + rejected);
+			}
+			return true;
 		}
 
 		// The patch only names these three when they were asked for, so a zero
@@ -1954,32 +2101,45 @@ namespace
 			_snwprintf(extra, 95, L", %d camo, %d mission, %d market",
 				camo, mission, market);
 		}
-		_snwprintf(line, 219, L"Patch: %ls%d custom, %d items, %d lvl, %d pro, %d bits%ls",
+		_snwprintf(line, 219, L"Patch: %ls%d custom, %d items, %d lvl, %d pro, %d bits, %d music%ls",
 			where.c_str(),
 			numberBefore(text, L" custom writes"),
 			numberBefore(text, L" purchased"),
 			numberBefore(text, L" at level"),
 			numberBefore(text, L" pro flags"),
 			numberBefore(text, L" unlock bytes"),
+			numberBefore(text, L" music"),
 			extra);
-		noteOk(line);
+		if (!rejected.empty())
+		{
+			// Part of the write went in; one entry did not.
+			noteOk(line);
+			noteFail(L"    Not a valid entry, skipped: " + rejected);
+		}
+		else
+		{
+			noteOk(line);
+		}
+		if (text.find(L"Campaign missions were not written") != std::wstring::npos)
+		{
+			noteFail(L"    Campaign missions need the campaign tree — set statsmode=cp "
+				L"and open the campaign once.");
+		}
+		return true;
 	}
 
-	// ---------------------------------------------------------------------
 	// Writes into the profile
 	//
 	// Everything below asks the running patch to write into the live stats
 	// tree: it puts entries in t7patch.conf and sets unlockprofile, and the
 	// patch reports back through t7patch.unlocks.log.
-	// ---------------------------------------------------------------------
+
 	// Every Apply on every tab reads its number through here.
 	//
-	// ES_NUMBER keeps the boxes to digits, which left empty, over-long and
-	// out-of-range to catch, and nothing was catching them: the rank boxes
-	// took any 4 digits, the value boxes rejected only negatives, and wcstol
-	// turned a 10-digit entry into LONG_MAX and wrote that. A rejected entry
-	// says the range rather than clamping silently, so what lands in the
-	// profile is always the number that was typed.
+	// ES_NUMBER keeps the boxes to digits but still lets empty, over-long
+	// and out-of-range entries through, so they are caught here. A rejected
+	// entry says the range rather than clamping silently, so what lands in
+	// the profile is always the number that was typed.
 	bool readValue(HWND field, const std::wstring& what, Bounds bounds,
 		unsigned long long& out)
 	{
@@ -2022,7 +2182,7 @@ namespace
 	{
 		ui.writeWatchArmed = true;
 		ui.writeWatch = Stopwatch{};
-		ui.writeWatchLog = ui.unlockLog;
+		ui.writeWatchLines = ui.unlockLogLines;
 	}
 
 	// Writes only reach the profile through the running patch. Notes why
@@ -2049,14 +2209,41 @@ namespace
 		return false;
 	}
 
-	// Sets unlock_custom and the tree it targets, and asks for the write.
-	// Only the custom list should run: the category switches stay as they
-	// are, but a stat edit must not drag 256 item writes along with it.
-	void queueCustomWrite(cfg::Config& fresh, const std::string& custom, const char* statsMode)
+	// A value that differs on every press, so the patch can tell a new
+	// request from one it has already carried out.
+	std::string freshRequestId()
 	{
-		fresh.set("unlock_custom", custom);
-		fresh.set("statsmode", statsMode);
-		fresh.setFlag("unlockprofile", true);
+		static unsigned long long last = 0;
+		unsigned long long now = GetTickCount64();
+		if (now <= last)
+		{
+			now = last + 1;
+		}
+		last = now;
+		return std::to_string(now);
+	}
+
+	// Asks for one stat edit: exactly these entries, into `statsMode`'s tree,
+	// once. The category switches are not written, and the entries are not
+	// added to unlock_custom - which every later profile write replays - so a
+	// value set today is not written back over the profile next week.
+	void queueStatWrite(cfg::Config& fresh, const std::string& entries, const char* statsMode)
+	{
+		fresh.set("stat_writes", entries);
+		fresh.set("stat_mode", statsMode);
+		fresh.set("stat_request", freshRequestId());
+	}
+
+	// Asks for one write of the profile selection (the switches plus
+	// unlock_custom). The patch acts on a new unlock_request value only, so
+	// nothing is written again when the game is next started.
+	void queueProfileWrite(cfg::Config& fresh)
+	{
+		putSelection(fresh);
+		// Left at 1 by builds that wrote on every load; the patch now only
+		// acts on it being switched on, so 0 is the resting state.
+		fresh.setFlag("unlockprofile", false);
+		fresh.set("unlock_request", freshRequestId());
 	}
 
 	// Saves an edited copy and arms the watchdog for the patch's answer;
@@ -2072,7 +2259,6 @@ namespace
 		return true;
 	}
 
-	// "1 group" / "3 groups".
 	std::wstring groupCount(int count)
 	{
 		return std::to_wstring(count) + (count == 1 ? L" group" : L" groups");
@@ -2136,8 +2322,7 @@ namespace
 		{
 			return;
 		}
-		putSelection(fresh);
-		fresh.setFlag("unlockprofile", true);
+		queueProfileWrite(fresh);
 		if (!commitProfileWrite(fresh, watch))
 		{
 			return;
@@ -2150,11 +2335,17 @@ namespace
 	void onSaveClicked()
 	{
 		const Stopwatch watch;
+		if (const std::wstring problem = textFieldProblem(); !problem.empty())
+		{
+			noteFail(L"Not saved — " + problem, watch);
+			return;
+		}
 		if (!writeEverything())
 		{
 			noteFail(L"Save failed — could not write " + ui.config.path(), watch);
 			return;
 		}
+		showConfigText();   // an emptied name box shows the default again
 		noteOk(L"Saved. " + describeTarget(), watch);
 	}
 
@@ -2179,8 +2370,7 @@ namespace
 		{
 			return;
 		}
-		putSelection(fresh);
-		fresh.setFlag("unlockprofile", true);
+		queueProfileWrite(fresh);
 		if (!commitProfileWrite(fresh, watch))
 		{
 			return;
@@ -2190,9 +2380,9 @@ namespace
 			L" into your profile — lands at the next menu refresh.", watch);
 	}
 
-	// Appends `playerstatslist[<index>]/statvalue=<value>` to unlock_custom
-	// and asks the patch to apply it. Same engine the unlock write uses, so
-	// the value goes into the live tree and is uploaded with it.
+	// Asks the patch to write `playerstatslist[<index>]/statvalue=<value>`
+	// once. Same engine the unlock write uses, so the value goes into the
+	// live tree and is uploaded with it.
 	void onApplyStatClicked()
 	{
 		const Stopwatch watch;
@@ -2217,12 +2407,10 @@ namespace
 		{
 			return;
 		}
-		// Replace any earlier value for this stat rather than stacking, and
-		// target the tree whose names are on screen, so the index means what
+		// Target the tree whose names are on screen, so the index means what
 		// the list said it meant. The patch only writes a named mode into a
 		// tree that identifies as that mode.
-		queueCustomWrite(fresh, withStat(fresh.get("unlock_custom"), ui.statSelected, value),
-			statsTreeKey());
+		queueStatWrite(fresh, withStat({}, ui.statSelected, value), statsTreeKey());
 		if (!commitProfileWrite(fresh, watch))
 		{
 			return;
@@ -2294,7 +2482,7 @@ namespace
 		}
 		const bool writePrestige = !prestigeText.empty() || paragonLevel;
 
-		std::string custom = fresh.get("unlock_custom");
+		std::string custom;
 		std::wstring said;
 
 		if (!levelText.empty())
@@ -2327,7 +2515,7 @@ namespace
 			said += L"prestige " + std::to_wstring(prestige);
 		}
 
-		queueCustomWrite(fresh, custom, statsTreeKey());
+		queueStatWrite(fresh, custom, statsTreeKey());
 		if (!commitProfileWrite(fresh, watch))
 		{
 			return;
@@ -2358,7 +2546,7 @@ namespace
 		const std::string path = "playerstatsbymap[" + std::to_string(ui.mapSelected) +
 			"]/stats[" + std::to_string(ui.mapStatSelected) + "]/statvalue";
 		// Per-map stats are zombies only.
-		queueCustomWrite(fresh, withPath(fresh.get("unlock_custom"), path, value), "zm");
+		queueStatWrite(fresh, withPath({}, path, value), "zm");
 		if (!commitProfileWrite(fresh, watch))
 		{
 			return;
@@ -2416,6 +2604,22 @@ namespace
 			return;
 		}
 		noteOk(L"Asked the patch to stop spinning.", watch);
+	}
+
+	// Closing while the loader thread is mid-injection would end this process
+	// with remote calls into the game half done: a reload could be left with
+	// the old patch unloaded and the new one never started. So the window
+	// stays until the injection reports back.
+	void closeWindow()
+	{
+		if (ui.injecting)
+		{
+			noteInfo(L"Still starting the patch — the window closes once it is done.");
+			ui.closeWhenInjected = true;
+			InvalidateRect(ui.window, nullptr, FALSE);
+			return;
+		}
+		DestroyWindow(ui.window);
 	}
 
 	void showTab(Tab tab)
@@ -2514,7 +2718,7 @@ namespace
 			onSaveClicked();
 			break;
 		case IdClose:
-			DestroyWindow(ui.window);
+			closeWindow();
 			break;
 		default:
 			if (isRow(widget.id, kMapRowBase, kMapCount))
@@ -2545,9 +2749,7 @@ namespace
 		InvalidateRect(ui.window, nullptr, FALSE);
 	}
 
-	// ---------------------------------------------------------------------
 	// Painting
-	// ---------------------------------------------------------------------
 	void drawText(HDC dc, const std::wstring& text, HFONT font, theme::Rgb colour,
 		RECT bounds, UINT format = DT_LEFT | DT_VCENTER | DT_SINGLELINE, int tracking = 0)
 	{
@@ -3122,7 +3324,7 @@ namespace
 
 			drawText(dc, L"Spins", ui.fontLabel, theme::textMuted, ui.box.spinsLabel);
 			drawText(dc, L"1 to 1000. The patch repeats the last spin it saw in this game "
-				L"session, a quarter second apart, and reports each step under Activity.",
+				L"session, about one and a half seconds apart, and reports each step under Activity.",
 				ui.fontSub, theme::textFaint, ui.box.spinsHint,
 				DT_LEFT | DT_TOP | DT_WORDBREAK);
 		}
@@ -3180,7 +3382,6 @@ namespace
 				DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 		}
 
-		// ---- activity box ----
 		drawText(dc, L"Activity", ui.fontLabel, theme::textMuted, ui.box.activityLabel);
 		{
 			const int total = static_cast<int>(ui.activity.size());
@@ -3282,9 +3483,7 @@ namespace
 		EndPaint(window, &ps);
 	}
 
-	// ---------------------------------------------------------------------
 	// Window
-	// ---------------------------------------------------------------------
 	void enableDarkTitleBar(HWND window)
 	{
 		using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
@@ -3443,7 +3642,6 @@ namespace
 		case WM_COMMAND:
 			if (HIWORD(wParam) == EN_CHANGE)
 			{
-				// Retype the search and the list follows along.
 				if (LOWORD(wParam) == kEditSearch)
 				{
 					ui.statScroll = 0;
@@ -3585,6 +3783,11 @@ namespace
 		{
 			ui.injecting = false;
 			const std::unique_ptr<std::wstring> message(reinterpret_cast<std::wstring*>(lParam));
+			if (ui.closeWhenInjected)
+			{
+				DestroyWindow(window);
+				return 0;
+			}
 			refreshPatchStatus();
 			refreshInjectLabel();
 			if (wParam)
@@ -3690,27 +3893,33 @@ namespace
 				}
 			}
 
-			// A stat beats reading the whole file twice a second.
+			// A stat beats reading the file twice a second. Every line added
+			// since the last tick is shown, not just the newest: the patch can
+			// log several in one tick (a write's result and a spin step, say).
 			const std::uint64_t logStamp = util::fileStamp(ui.unlockLogPath);
 			const bool logChanged = logStamp != ui.unlockLogStamp;
 			ui.unlockLogStamp = logStamp;
-			if (const std::wstring line = logChanged
-				? cfg::lastLineOf(ui.unlockLogPath) : ui.unlockLog;
-				line != ui.unlockLog)
+			if (logChanged)
 			{
-				const bool first = ui.unlockLog.empty();
-				ui.unlockLog = line;
-				// What the patch itself reported back about the last write.
-				if (!line.empty() && !first)
+				const std::vector<std::wstring> lines =
+					cfg::newLinesOf(ui.unlockLogPath, ui.unlockLogOffset);
+				for (const std::wstring& line : lines)
 				{
-					notePatchLine(line);
+					if (notePatchLine(line))
+					{
+						++ui.unlockLogLines;
+					}
 				}
-				repaint = true;
+				if (!lines.empty())
+				{
+					ui.unlockLog = lines.back();
+					repaint = true;
+				}
 			}
 
 			if (ui.writeWatchArmed)
 			{
-				if (ui.unlockLog != ui.writeWatchLog)
+				if (ui.unlockLogLines != ui.writeWatchLines)
 				{
 					ui.writeWatchArmed = false;   // the patch answered
 				}
@@ -3752,7 +3961,7 @@ namespace
 		case WM_KEYDOWN:
 			if (wParam == VK_ESCAPE)
 			{
-				DestroyWindow(window);
+				closeWindow();
 				return 0;
 			}
 			if (wParam == VK_TAB)
@@ -3763,7 +3972,7 @@ namespace
 			}
 			break;
 		case WM_CLOSE:
-			DestroyWindow(window);
+			closeWindow();
 			return 0;
 		case WM_DESTROY:
 			PostQuitMessage(0);
@@ -3792,7 +4001,7 @@ namespace
 		// Resource 1 is the app icon (assets/app.rc, compiled by build.ps1
 		// through windres). Explorer and the taskbar find it on their own;
 		// the title bar and alt-tab only show it if the class carries it.
-		// Built without windres these come back null, which is the old look.
+		// Built without windres these come back null.
 		windowClass.hIcon = static_cast<HICON>(LoadImageW(instance,
 			MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
 			GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
@@ -3862,7 +4071,6 @@ namespace
 			}
 		}
 
-		// Labels are padded to one column so the values line up.
 		const auto line = [&](const wchar_t* label, const std::wstring& value)
 		{
 			std::fwprintf(out, L"%-16ls%ls\n", label, value.c_str());
@@ -3879,13 +4087,14 @@ namespace
 		flag(L"autoinstallmods", "autoinstallmods", false);
 		flag(L"autoupdate", "autoupdate", false);
 		flag(L"autoinject", "autoinject", false);
-		flag(L"unlockprofile", "unlockprofile", false);
+		line(L"statsmode", widen(config.get("statsmode", "auto")));
 		flag(L"write items", "unlock_items", true);
 		flag(L"write levels", "unlock_levels", true);
 		flag(L"write pro", "unlock_pro", true);
 		flag(L"write bits", "unlock_bits", true);
 		flag(L"write music", "unlock_music", true);
 		flag(L"write camos", "unlock_camos", false);
+		flag(L"write market", "unlock_blackmarket", true);
 		flag(L"write missions", "unlock_missions", false);
 		line(L"patch dll", ui.patchDll);
 		line(L"game pid", std::to_wstring(ui.patch.pid));
@@ -3979,7 +4188,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 		ui.unlockLogPath = (cut == std::wstring::npos)
 			? std::wstring(L"t7patch.unlocks.log")
 			: configPath.substr(0, cut + 1) + L"t7patch.unlocks.log";
+		// What is in the log already is history: only lines from now on are
+		// shown.
 		ui.unlockLog = cfg::lastLineOf(ui.unlockLogPath);
+		ui.unlockLogOffset = cfg::sizeOf(ui.unlockLogPath);
+		ui.unlockLogStamp = util::fileStamp(ui.unlockLogPath);
 	}
 	refreshPatchStatus();
 	refreshInjectLabel();

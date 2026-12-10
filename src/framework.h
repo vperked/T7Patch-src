@@ -66,7 +66,6 @@ inline bool contains_number(const Container& values, int value)
 	return std::find(std::begin(values), std::end(values), value) != std::end(values);
 }
 
-// Case-insensitive ASCII prefix comparison of at most `count` characters.
 inline bool starts_with_icase(std::string_view text, std::string_view prefix)
 {
 	if (text.size() < prefix.size())
@@ -86,18 +85,17 @@ inline bool starts_with_icase(std::string_view text, std::string_view prefix)
 // session is logged to t7patch.unlocks.log.
 //
 // The last four were read out of the game's own handler (CL_ConnectionlessCMD,
-// rva 0x134CD70, September dump), which this list had been silently refusing:
+// rva 0x134CD70, September dump):
 //   connectResponseMigration  the new host's answer after a host migration;
 //                             the game sends it to the same code as
 //                             connectResponse, so it is exactly as safe.
-//                             Dropping it left migrated sessions half-joined.
+//                             Dropping it leaves migrated sessions half-joined.
 //   relay                     `relay <client> <payload>`: the host forwarding
 //                             traffic between two players who cannot reach
 //                             each other directly (strict NAT). The payload is
 //                             read into a fixed 0x400-byte buffer, and whoever
 //                             receives it runs it through this same filter.
-//                             Dropping it broke only the joins that needed a
-//                             relay - which is why joining failed "sometimes".
+//                             Dropping it breaks the joins that need a relay.
 //   loadingnewmap             acted on only when the sender is the server we
 //                             are connected to (the game compares addresses).
 //   vt                        one byte, which the game range-checks (<= 0x11).
@@ -129,10 +127,7 @@ inline constexpr std::string_view legit_packets[] = {
 #define STATS_DUMP_NAME "t7patch.stats.txt"
 
 // The whole-tree stats reader (StatsEditor.cpp, driven by `statsdump=1`).
-// It was switched off after it crashed the game inside the DDL walk: a path
-// step of the wrong kind made the walk read an integer as a member name. Every
-// step now goes through stats_ddl::Walk (StatsDdl.h), which checks the kind
-// first. Set this to 0 to build without the reader while bisecting a crash.
+// Set this to 0 to build without the reader while bisecting a crash.
 #ifndef T7_STATS_DUMP_ENABLED
 #define T7_STATS_DUMP_ENABLED 1
 #endif

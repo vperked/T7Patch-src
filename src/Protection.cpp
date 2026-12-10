@@ -17,8 +17,7 @@ Protection::PacketInspector Protection::handle_packet_callbacks[256] = {};
 __int64 Protection::Old_lobbymsgprints = 0;
 __int64 Protection::CachedRetnAddy = 0;
 // Must be resolved eagerly: Protection::ExceptHook resumes threads through this
-// pointer, and it used to be left NULL (turning every handled fault into a
-// second, fatal access violation at address 0).
+// pointer, and a NULL here turns every handled fault into a fatal AV at 0.
 tZwContinue Protection::ZwContinue = reinterpret_cast<tZwContinue>(
 	GetProcAddress(GetModuleHandleA("ntdll.dll"), "ZwContinue"));
 tI_stricmp Protection::I_stricmp = nullptr;
@@ -184,7 +183,7 @@ bool Protection::IsFriendByXUIDUncached(__int64 xuid)
 		}
 	}
 
-	next_update_friendslist_time = GetTickCount64() + 30 * 1000; // once every 30 seconds
+	next_update_friendslist_time = GetTickCount64() + 30 * 1000;
 	return friends_set.contains(xuid);
 }
 
@@ -334,7 +333,6 @@ void Protection::GetDlcDownloadProgress(INT64 api, INT32 appId, INT64* downloade
 	entry.total = *total;
 }
 
-// Returns true if `xuid` is a member of the lobby we are currently in.
 static bool IsXuidInCurrentLobby(__int64 xuid)
 {
 	const LobbyType sessionType = Protection::LobbySession_GetControllingLobbySession(LOBBY_MODULE_CLIENT)
@@ -448,12 +446,12 @@ bool Protection::IsBadReadPtr(void* p)
 }
 
 std::unordered_map<__int64, std::unordered_map<int, __int64>> Protection::SteamHAPIHooks;
-void Protection::SwapSteamAPIPointer(__int64 hLibrary, int vPointerIndex, void* CallFuncReplace)
+void Protection::RecordSteamAPIPointer(__int64 hLibrary, int vPointerIndex, void* CallFuncReplace)
 {
 	const auto steamLibrary = *(INT64*)hLibrary;
 	INT64* const slot = *(INT64**)steamLibrary + vPointerIndex;
 
-	// Remember what the slot held so the original can still be called (and
+	// Remember what the slot holds so the original can still be called (and
 	// restored on unload). A slot that already holds the detour was swapped
 	// before: its saved original is kept, never replaced by the detour itself.
 	if (*slot == reinterpret_cast<INT64>(CallFuncReplace))
@@ -461,6 +459,20 @@ void Protection::SwapSteamAPIPointer(__int64 hLibrary, int vPointerIndex, void* 
 		return;
 	}
 	SteamHAPIHooks[hLibrary][vPointerIndex] = *slot;
+}
+
+void Protection::SwapSteamAPIPointer(__int64 hLibrary, int vPointerIndex, void* CallFuncReplace)
+{
+	const auto steamLibrary = *(INT64*)hLibrary;
+	INT64* const slot = *(INT64**)steamLibrary + vPointerIndex;
+
+	// Only once RecordSteamAPIPointer has saved the original: without it the
+	// detour would have nothing to call through to.
+	if (*slot == reinterpret_cast<INT64>(CallFuncReplace) ||
+		!GetOriginalSteamPtr(hLibrary, vPointerIndex))
+	{
+		return;
+	}
 	t7::patch_value(reinterpret_cast<std::uintptr_t>(slot), CallFuncReplace);
 }
 
@@ -489,10 +501,8 @@ INT64 Protection::GetOriginalSteamPtr(__int64 hLibrary, int vtIndex)
 	return slot == library->second.end() ? 0 : slot->second;
 }
 
-// ---------------------------------------------------------------------------
 // t7patch.conf: simple key=value file next to the game executable, reloaded
 // whenever its timestamp changes.
-// ---------------------------------------------------------------------------
 
 namespace
 {
@@ -521,6 +531,23 @@ namespace
 		return parsed.ec == std::errc{} ? value : 0;
 	}
 
+	// The longest prefix of `text` that fits `maxBytes` without cutting a UTF-8
+	// sequence in half: a name or password cut mid-character would differ from
+	// what the settings window shows, and from what another player typed.
+	std::string utf8_prefix(const std::string& text, std::size_t maxBytes)
+	{
+		if (text.size() <= maxBytes)
+		{
+			return text;
+		}
+		std::size_t cut = maxBytes;
+		while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80)
+		{
+			--cut;
+		}
+		return text.substr(0, cut);
+	}
+
 	struct patch_config
 	{
 		static constexpr std::size_t MaxPasswordLength = 1023;
@@ -543,6 +570,17 @@ namespace
 		bool unlock_camos = false;
 		bool unlock_missions = false;
 		std::string unlock_custom;
+		// Every new value asks for one profile write (the categories above
+		// plus unlock_custom, into `statsmode`'s tree). The settings window
+		// writes a fresh one per press, the same way gumspin_request works.
+		std::string unlock_request;
+		// One stat edit: the entries to write, the tree they were written
+		// for, and a request value that changes per press. Only these entries
+		// are written - none of the categories - and they are not kept and
+		// replayed the way unlock_custom is.
+		std::string stat_writes;
+		std::string stat_mode = "auto";
+		std::string stat_request;
 		int unlock_level = UNLOCK_WEAPON_LEVEL;
 		bool unlock_upload = true;
 		int gumspin = 0;
@@ -609,6 +647,10 @@ namespace
 				outfile << "unlock_missions=" << (unlock_missions ? 1 : 0) << '\n';
 				outfile << "unlock_blackmarket=" << (unlock_blackmarket ? 1 : 0) << '\n';
 				outfile << "unlock_custom=" << unlock_custom << '\n';
+				outfile << "unlock_request=" << unlock_request << '\n';
+				outfile << "stat_writes=" << stat_writes << '\n';
+				outfile << "stat_mode=" << stat_mode << '\n';
+				outfile << "stat_request=" << stat_request << '\n';
 				outfile << "unlock_level=" << unlock_level << '\n';
 				outfile << "unlock_upload=" << (unlock_upload ? 1 : 0) << '\n';
 				outfile << "gumspin=" << gumspin << '\n';
@@ -644,7 +686,7 @@ namespace
 				}
 
 				const auto sep = line.find('=');
-				if (sep == std::string::npos) // must have a value
+				if (sep == std::string::npos)
 				{
 					continue;
 				}
@@ -657,11 +699,13 @@ namespace
 				case FNV32("playername"):
 					if (!value.empty())
 					{
-						playername = value.substr(0, sizeof(Protection::CustomName) - 1);
+						playername = utf8_prefix(value, sizeof(Protection::CustomName) - 1);
 					}
 					break;
 				case FNV32("isfriendsonly"):
-					isfriendsonly = parse_flag(value) != 0;
+					// Exactly 1, like every other flag and like the settings
+					// window, so the switch there shows what this does.
+					isfriendsonly = parse_flag(value) == 1;
 					break;
 				case FNV32("autoinstallmods"):
 					autoinstallmods = parse_flag(value) == 1;
@@ -696,6 +740,22 @@ namespace
 				case FNV32("unlock_custom"):
 					unlock_custom = value;
 					break;
+				case FNV32("unlock_request"):
+					unlock_request = std::string(trim(value));
+					break;
+				case FNV32("stat_writes"):
+					stat_writes = value;
+					break;
+				case FNV32("stat_mode"):
+				{
+					stats_ddl::Tree parsed = stats_ddl::Tree::Auto;
+					stats_ddl::ParseTree(trim(value), parsed);
+					stat_mode = stats_ddl::TreeName(parsed);
+					break;
+				}
+				case FNV32("stat_request"):
+					stat_request = std::string(trim(value));
+					break;
 				case FNV32("unlock_level"):
 					unlock_level = parse_flag(value);
 					break;
@@ -724,11 +784,7 @@ namespace
 					break;
 				}
 				case FNV32("networkpassword"):
-					if (value.size() > MaxPasswordLength)
-					{
-						value.resize(MaxPasswordLength);
-					}
-					networkpassword = std::move(value);
+					networkpassword = utf8_prefix(value, MaxPasswordLength);
 					break;
 				default:
 					break;
@@ -803,7 +859,6 @@ namespace
 		static int lastGumspin = 0;
 		static int lastGumspinInterval = 0;
 		static std::string lastGumspinRequest;
-		//
 		// These start over every time the DLL is loaded, so the first read of
 		// the file is not an edge - it is just whatever the file already held,
 		// written for some earlier session. Acting on it would make a fresh
@@ -842,41 +897,82 @@ namespace
 			lastGumspinRequest = user_config.gumspin_request;
 		}
 
-		// Which session mode's stats tree the stats writer and dump work on.
+		// Which session mode's stats tree the profile write and the dump work on.
 		stats_ddl::Tree statsTree = stats_ddl::Tree::Auto;
 		stats_ddl::ParseTree(user_config.statsmode, statsTree);
 		stats_ddl::TargetTree().store(statsTree);
 
+		// Profile writes, stat edits and dumps follow the same rule as the
+		// factory above: they happen when a request is made while this
+		// instance is running, never because the file still holds one from an
+		// earlier session: otherwise a stat set once would be written again -
+		// and uploaded over everything earned since - at every later injection.
+		//
+		// The first read only records where things stand. After it:
+		//   * a new unlock_request, or unlockprofile switched from 0 to 1 (by
+		//     hand), writes the profile selection once;
+		//   * a new stat_request writes stat_writes once, into stat_mode's tree,
+		//     with every category off;
+		//   * statsdump switched from 0 to 1 dumps once.
+		static bool requestsSeen = false;
+		static bool lastUnlockProfile = false;
+		static bool lastStatsDump = false;
+		static std::string lastUnlockRequest;
+		static std::string lastStatRequest;
+		const bool firstRequestRead = !requestsSeen;
+		requestsSeen = true;
+
+		const bool profileRequested = !firstRequestRead &&
+			((user_config.unlockprofile && !lastUnlockProfile) ||
+			 (!user_config.unlock_request.empty() && user_config.unlock_request != lastUnlockRequest));
+		const bool statRequested = !firstRequestRead &&
+			!user_config.stat_request.empty() && user_config.stat_request != lastStatRequest;
+		const bool dumpRequested = !firstRequestRead && user_config.statsdump && !lastStatsDump;
+		lastUnlockProfile = user_config.unlockprofile;
+		lastUnlockRequest = user_config.unlock_request;
+		lastStatRequest = user_config.stat_request;
+		lastStatsDump = user_config.statsdump;
+
 #if T7_STATS_DUMP_ENABLED
-		if (user_config.statsdump)
+		if (dumpRequested)
 		{
 			stats_editor::Request(stats_editor::Mode::Full);
 		}
+#else
+		(void)dumpRequested;
 #endif
 
-		stats_unlock::Selection selection;
-		selection.items = user_config.unlock_items;
-		selection.levels = user_config.unlock_levels;
-		selection.pro = user_config.unlock_pro;
-		selection.bits = user_config.unlock_bits;
-		selection.music = user_config.unlock_music;
-		selection.camos = user_config.unlock_camos;
-		selection.missions = user_config.unlock_missions;
-		selection.blackmarket = user_config.unlock_blackmarket;
-		selection.custom = user_config.unlock_custom;
-		selection.weaponLevel = user_config.unlock_level;
-		selection.upload = user_config.unlock_upload;
-		stats_unlock::SetSelection(selection);
-
 		// Queued here, performed on a game thread: see stats_unlock.
-		// Switching unlock profile on always writes; while it stays on, an edit
-		// that leaves the stats request unchanged does not repeat the write.
-		static bool wasUnlockProfileOn = false;
-		if (user_config.unlockprofile)
+		if (profileRequested)
 		{
-			stats_unlock::Request(!wasUnlockProfileOn);
+			stats_unlock::Selection selection;
+			selection.items = user_config.unlock_items;
+			selection.levels = user_config.unlock_levels;
+			selection.pro = user_config.unlock_pro;
+			selection.bits = user_config.unlock_bits;
+			selection.music = user_config.unlock_music;
+			selection.camos = user_config.unlock_camos;
+			selection.missions = user_config.unlock_missions;
+			selection.blackmarket = user_config.unlock_blackmarket;
+			selection.custom = user_config.unlock_custom;
+			selection.weaponLevel = user_config.unlock_level;
+			selection.upload = user_config.unlock_upload;
+			selection.tree = statsTree;
+			stats_unlock::Request(selection);
 		}
-		wasUnlockProfileOn = user_config.unlockprofile;
+		if (statRequested)
+		{
+			stats_unlock::Selection selection;
+			selection.items = selection.levels = selection.pro = false;
+			selection.bits = selection.music = false;
+			selection.camos = selection.missions = selection.blackmarket = false;
+			selection.custom = user_config.stat_writes;
+			selection.upload = user_config.unlock_upload;
+			stats_ddl::Tree statTree = stats_ddl::Tree::Auto;
+			stats_ddl::ParseTree(user_config.stat_mode, statTree);
+			selection.tree = statTree;
+			stats_unlock::Request(selection);
+		}
 		SetNetworkPassword(user_config.networkpassword.c_str());
 	}
 
@@ -896,10 +992,8 @@ namespace
 		// use. Seeding it randomly is what makes the token unguessable, which is
 		// why this write exists at all.
 		//
-		// std::rand() on MinGW yields only 15 bits (0..32767), so the high half
-		// of the word was always zero and the token was one of 32768 values -
-		// brute-forceable. A full 32-bit draw from a real entropy source takes
-		// that to 2^32. Nothing bounds or indexes with this value (the only use
+		// A full 32-bit draw from a real entropy source, not std::rand(), which
+		// on MinGW yields only 15 bits (32768 values, brute-forceable). Nothing bounds or indexes with this value (the only use
 		// is the equality test above), and `inc` wrapping is harmless to an
 		// equality check, so full width is safe as well as stronger.
 		std::random_device entropy;
@@ -945,17 +1039,13 @@ namespace
 
 // The hooks XOR the network password into every packet checksum (see
 // Sys_ChecksumCopy in Hooks.cpp) and read it on their very first call, but it
-// is a static that starts at zero in a freshly loaded module. Leaving it until
-// install() meant the hooks were live and checksumming with a zero password
-// until then - on a reload, a window where this peer disagrees with everyone
-// else still in the match.
+// is a static that starts at zero in a freshly loaded module, so it has to be
+// loaded before the hooks go live.
 //
-// Only the password. An earlier version ran the whole of apply_settings() here
-// and took a build that survived 30 consecutive hot-swaps down to 10: that path
-// also calls SetPlayerName, which writes into the game's own name buffers at
-// pUserData/pNameBuffer, and queues a stats write, none of which is safe before
-// the hooks and the rest of install() exist. The full load stays where it was,
-// at the end of install().
+// Only the password: the rest of apply_settings() calls SetPlayerName, which
+// writes into the game's own name buffers at pUserData/pNameBuffer, and queues
+// a stats write, none of which is safe before the hooks and the rest of
+// install() exist. The full load stays at the end of install().
 void Protection::load_network_password_early()
 {
 	if (settings_loaded.exchange(true))
@@ -1104,10 +1194,8 @@ void Protection::install()
 	// here so install() remains correct on its own.
 	bind_game_functions();
 
-	// No SetNetworkPassword(0) here. It was always close to a no-op - a fresh
-	// module's PrivatePassword is already zero - but now that the settings are
-	// loaded before the hooks go live, zeroing it here would throw away the
-	// real password and the reload below would not put it back.
+	// No SetNetworkPassword(0) here: the password is loaded before the hooks
+	// go live, and zeroing it here would throw it away.
 
 	if (*CustomName)
 	{
@@ -1131,7 +1219,18 @@ void Protection::install()
 		? reinterpret_cast<__int64>(oIsProcessorFeaturePresent)
 		: reinterpret_cast<__int64>(&IsProcessorFeaturePresent);
 
-	for (const auto& hook : SteamHooks())
+	// Two passes. The detours look their originals up in SteamHAPIHooks on
+	// every call, without a lock, and Steam calls them from its own threads.
+	// Inserting into the map while an earlier swap was already live could
+	// rehash it under one of those lookups; recording every original first
+	// means the map is complete, and never written again, before the first
+	// detour can run.
+	const auto steamHooks = SteamHooks();
+	for (const auto& hook : steamHooks)
+	{
+		RecordSteamAPIPointer(hook.library, hook.vtableIndex, hook.detour);
+	}
+	for (const auto& hook : steamHooks)
 	{
 		SwapSteamAPIPointer(hook.library, hook.vtableIndex, hook.detour);
 	}
@@ -1169,8 +1268,6 @@ void Protection::install()
 	*(DWORD*)(ptrDvar + 0x18) = 0; // clear flags
 
 	Dvar_SetFromStringByName("g_allowvote", "0", true);
-
-	//Dvar_SetFromStringByName("sv_mapswitch", "0", true); // Caused inf black screen when loading campaign maps.
 
 	Dvar_SetFromStringByName("maxvoicepacketsperframe", "0", true);
 
@@ -1279,7 +1376,6 @@ int Protection::MSG_JoinParty_Package_Inspect(char* _this, char* lobbyMsg)
 
 	if (!packageOK)
 	{
-		// bad packet
 		return 1;
 	}
 
@@ -1309,7 +1405,7 @@ int Protection::MSG_JoinParty_Package_Inspect(char* _this, char* lobbyMsg)
 
 			if (!packageOK)
 			{
-				return 4; // bad packet
+				return 4;
 			}
 
 			bool expected = (i + 1) < *(__int32*)(_this + 24);
@@ -1321,7 +1417,7 @@ int Protection::MSG_JoinParty_Package_Inspect(char* _this, char* lobbyMsg)
 		}
 	}
 
-	return 0; // packet is fine
+	return 0;
 }
 
 int Protection::MSG_LobbyState_Package_Inspect(char* __this, char* lobbyMsg)
@@ -1351,7 +1447,6 @@ int Protection::MSG_LobbyState_Package_Inspect(char* __this, char* lobbyMsg)
 
 	if (!packageOK)
 	{
-		// bad packet
 		return 1;
 	}
 
@@ -1390,7 +1485,7 @@ int Protection::MSG_LobbyState_Package_Inspect(char* __this, char* lobbyMsg)
 
 		if (!packageOK)
 		{
-			return 100 + 1; // bad packet
+			return 100 + 1;
 		}
 
 		index++;
@@ -1408,7 +1503,6 @@ int Protection::MSG_LobbyState_Package_Inspect(char* __this, char* lobbyMsg)
 
 	if (!packageOK)
 	{
-		// bad packet
 		return 3;
 	}
 
@@ -1431,7 +1525,6 @@ int Protection::MSG_LobbyState_Package_Inspect(char* __this, char* lobbyMsg)
 
 	if (!packageOK)
 	{
-		// bad packet
 		return 4;
 	}
 
@@ -1454,7 +1547,7 @@ int Protection::MSG_LobbyStateGame_Package_Inspect(char* __this, char* lobbyMsg)
 	// packageOK and returns 0 to carry on, or the code the caller should return
 	// (a bad-packet code, or a PERO/BoF code when the array runs long). A
 	// successful list implies packageOK was already true, so the caller passes
-	// its own packageOK straight into the next stage, exactly as before.
+	// its own packageOK straight into the next stage.
 	//
 	// Only the vote list and the pregame client list are shared. The first
 	// client list (lobbyMode 0) has a different stride and offsets, so it stays
@@ -1557,7 +1650,6 @@ int Protection::MSG_LobbyStateGame_Package_Inspect(char* __this, char* lobbyMsg)
 
 			if (!packageOK)
 			{
-				// bad pack
 				return 20 + 1;
 			}
 
@@ -1581,7 +1673,6 @@ int Protection::MSG_LobbyStateGame_Package_Inspect(char* __this, char* lobbyMsg)
 
 		if (!packageOK)
 		{
-			// bad packet
 			return 5;
 		}
 		return 0;
@@ -1627,7 +1718,6 @@ int Protection::MSG_LobbyStateGame_Package_Inspect(char* __this, char* lobbyMsg)
 
 		if (!packageOK)
 		{
-			// bad packet
 			return 10;
 		}
 

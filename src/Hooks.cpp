@@ -13,17 +13,16 @@ void* pOriginalGSFailure = nullptr;
 
 namespace hooks {
 
-	// --- IP privacy ------------------------------------------------------------
-	// Ported from Scroptss/T7Patch-src 937317d ("Add IP Spoofing"). BO3 hands
+	// IP privacy. Ported from Scroptss/T7Patch-src 937317d ("Add IP Spoofing"). BO3 hands
 	// every lobby member's real address to Demonware and to the other players in
 	// the lobby. These three hooks zero every private, loopback, link-local or
 	// CGNAT address in the outgoing copies: those describe the local network
 	// and are no use to anyone outside it.
 	//
-	// The public address is deliberately left alone. Upstream replaced it with
-	// a placeholder, and that made every lobby unjoinable: BO3 is peer to peer,
-	// so the info response, the invite and the Demonware session copy are
-	// exactly how another player finds the address to send their join to.
+	// The public address is deliberately left alone; replacing it makes every
+	// lobby unjoinable: BO3 is peer to peer, so the info response, the invite
+	// and the Demonware session copy are exactly how another player finds the
+	// address to send their join to.
 	// Nobody who can join is kept from the address anyway - it is the source
 	// of every packet we send them.
 	//
@@ -151,8 +150,7 @@ namespace hooks {
 		// Both copies therefore read inside the caller's own committed frame and
 		// cannot run off the end of a page; and since each detour only fires when
 		// the return address is that exact caller, the message cannot be anything
-		// else. An earlier version checked the source with VirtualQuery on every
-		// send - the unwind data makes that unnecessary.
+		// else.
 
 		// NOTE for all three detours: T7_RETURN_ADDRESS() is expanded directly in
 		// the detour body on purpose. Behind a helper function it would report
@@ -425,7 +423,6 @@ namespace hooks {
 				return 1;
 			}
 
-			// Filter packets, only allow legit packets through, block the rest
 			if (contains_string(legit_packets, message)) {
 				return CL_ConnectionlessCMD(clientNum, from, msg);
 			}
@@ -546,6 +543,7 @@ namespace hooks {
 		{
 			// A UI model refresh is a main-thread moment in the frontend,
 			// which is where a queued stats write belongs.
+			hooks::MaintainVMTHooks();
 			stats_unlock::DrainPending();
 			loot_spin::DrainPending();
 #if T7_STATS_DUMP_ENABLED
@@ -709,10 +707,7 @@ namespace hooks {
 				// Always dropped, as ReadP2PPacket already does on the Steam
 				// path. The game hands these to its own join-request handler
 				// (Sep RVA 0xE71C20), not LobbyMsg_HandleIM, and a malformed one
-				// crashes it, so nothing here would be safe to forward. (This used
-				// to read msg_t fields off the raw packet: it dropped nearly every
-				// join request by accident, and dereferenced a pointer taken from
-				// the packet when the sender lined the bytes up.)
+				// crashes it, so nothing here would be safe to forward.
 			{
 				static std::atomic<bool> noted{ false };
 				t7::note_first(noted, "network: dropped an instant-message join request (always refused; "
@@ -1033,7 +1028,7 @@ namespace hooks {
 			{
 				return 0;
 			}
-			if (!*(__int16*)REBASE(0x16293150)) // out of model paths to use (TODO: should we instead back this off and restart the UI?)
+			if (!*(__int16*)REBASE(0x16293150)) // out of model paths to use
 			{
 				return 0;
 			}
@@ -1084,9 +1079,8 @@ namespace hooks {
 		// vtable on this build has 51 methods: verified against the live object
 		// in the September 2026 dump, where *(*(DW_LOBBY) + 1384) points at a
 		// table of 51 consecutive code pointers (slots 0..50), with slot 51
-		// being the next object's data, not a method. (It was 50 here before,
-		// one short - slot 50 is a real method, so a dispatch through it read
-		// past the copy.) Re-confirm the count against a new binary.
+		// being the next object's data, not a method. Re-confirm the count
+		// against a new binary.
 		constexpr std::size_t LobbyVTableSize = 51;
 		constexpr std::size_t InstantMessageSlot = 192 / sizeof(uintptr_t);
 		// The slot we overwrite has to be inside the copy, or the write below is
@@ -1098,38 +1092,92 @@ namespace hooks {
 		uintptr_t g_lobbyVTableCopy[LobbyVTableSize] = {};
 	}
 
-	// Replaces the demonware lobby vtable with a copy whose instant-message
-	// handler (slot 24) drops everything.
+	namespace
+	{
+		// Set while the hook is meant to be in place: from ApplyVMTHooks until
+		// DestroyHooks. MaintainVMTHooks does nothing outside it, so a game
+		// thread still finishing a hook during teardown cannot re-install it.
+		std::atomic<bool> g_vmtActive{ false };
+
+		// Points the lobby object whose vtable lives at `slot` (currently
+		// holding `table`) at our copy. Every read goes through safe_read, so a
+		// table that is half torn down fails the copy instead of faulting.
+		bool hookLobbyVTable(uintptr_t** slot, uintptr_t* table)
+		{
+			uintptr_t copy[LobbyVTableSize];
+			for (std::size_t i = 0; i < LobbyVTableSize; ++i)
+			{
+				if (!t7::safe_read(reinterpret_cast<std::uintptr_t>(table + i), copy[i]))
+				{
+					return false;
+				}
+			}
+			copy[InstantMessageSlot] = (uintptr_t)functions::Global_InstantMessage;
+			// Every lobby object is the same class, so a copy already in use by
+			// an older object gets the same entries written back over it.
+			std::copy_n(copy, LobbyVTableSize, g_lobbyVTableCopy);
+			*slot = g_lobbyVTableCopy;
+			g_lobbyVTableSlot = slot;
+			g_originalLobbyVTable = table;
+			return true;
+		}
+	}
+
 	// Where the live lobby object keeps its vtable pointer, or nullptr if there
 	// is no lobby object right now. Derived fresh every time rather than
 	// trusted from last time: the object is destroyed and remade as the player
 	// moves between the menu and a match.
 	uintptr_t** liveLobbyVTableSlot()
 	{
-		const auto object = *(uintptr_t*)DW_LOBBY;
-		if (!object)
+		std::uintptr_t object = 0;
+		std::uintptr_t slot = 0;
+		if (!t7::safe_read(static_cast<std::uintptr_t>(DW_LOBBY), object) || !object ||
+			!t7::safe_read(object + 1384, slot))
+		{
 			return nullptr;
-		return *(uintptr_t***)(object + 1384);
+		}
+		return reinterpret_cast<uintptr_t**>(slot);
 	}
 
+	// Replaces the demonware lobby vtable with a copy whose instant-message
+	// handler (slot 24) drops everything.
 	void ApplyVMTHooks()
 	{
-		// Was an unguarded double dereference. Injecting or reloading while no
-		// lobby object exists read through null.
-		g_lobbyVTableSlot = liveLobbyVTableSlot();
-		if (!g_lobbyVTableSlot)
-			return;
-
-		g_originalLobbyVTable = *g_lobbyVTableSlot;
-		if (!g_originalLobbyVTable)
+		// There may be no lobby object yet (injecting or reloading outside a
+		// lobby); MaintainVMTHooks picks it up later.
+		g_vmtActive.store(true, std::memory_order_release);
+		uintptr_t** const slot = liveLobbyVTableSlot();
+		uintptr_t* table = nullptr;
+		if (!slot || !t7::safe_read(reinterpret_cast<std::uintptr_t>(slot), table) || !table)
 		{
-			g_lobbyVTableSlot = nullptr;
 			return;
 		}
+		hookLobbyVTable(slot, table);
+	}
 
-		std::copy_n(g_originalLobbyVTable, LobbyVTableSize, g_lobbyVTableCopy);
-		g_lobbyVTableCopy[InstantMessageSlot] = (uintptr_t)functions::Global_InstantMessage;
-		*g_lobbyVTableSlot = g_lobbyVTableCopy;
+	// The lobby object is destroyed and remade as the player moves between the
+	// menu and a match, and a remade object comes with the game's own vtable,
+	// so a hook applied only once at start would lapse at the first match.
+	// Called from a hook on the game's UI thread; looks at most once a
+	// second and re-hooks whatever object is live if it is not ours.
+	void MaintainVMTHooks()
+	{
+		static ULONGLONG nextCheck = 0;
+		const ULONGLONG now = GetTickCount64();
+		if (now < nextCheck || !g_vmtActive.load(std::memory_order_acquire))
+		{
+			return;
+		}
+		nextCheck = now + 1000;
+
+		uintptr_t** const slot = liveLobbyVTableSlot();
+		uintptr_t* table = nullptr;
+		if (!slot || !t7::safe_read(reinterpret_cast<std::uintptr_t>(slot), table) || !table ||
+			table == g_lobbyVTableCopy)
+		{
+			return;
+		}
+		hookLobbyVTable(slot, table);
 	}
 
 	void ApplyMemoryPatches()
@@ -1209,6 +1257,7 @@ namespace hooks {
 
 	void DestroyHooks()
 	{
+		g_vmtActive.store(false, std::memory_order_release);
 		MH_DisableHook(MH_ALL_HOOKS);
 
 		if (g_lobbyVTableSlot && g_originalLobbyVTable)
@@ -1219,15 +1268,10 @@ namespace hooks {
 			// this declines and the stale write - the actual hazard - does not
 			// happen.
 			//
-			// Note what this does NOT do: re-walk *(DW_LOBBY)+1384 to find the
-			// live slot and compare addresses. A guard that did exactly that
-			// was measured twice and lost both times (out24 unguarded, 25 of
-			// 25 swaps; out26 = out24 + that guard, dead on swap 7). The
-			// difference is the extra read: re-walking the game's pointer
-			// chain during teardown dereferences DW_LOBBY and an offset off
-			// it, and a non-null-but-stale pointer there faults - a read the
-			// original code never performed. This version reads only
-			// *g_lobbyVTableSlot, the very address it is about to write, so it
+			// Deliberately NOT re-walking *(DW_LOBBY)+1384 to find the live slot:
+			// during teardown a non-null-but-stale pointer in that chain faults
+			// (measured: a build with that guard died on hot-swap 7). Reading
+			// only *g_lobbyVTableSlot, the very address about to be written,
 			// cannot fault anywhere the unconditional store would not have.
 			if (*g_lobbyVTableSlot == g_lobbyVTableCopy)
 			{

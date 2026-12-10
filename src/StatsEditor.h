@@ -2,8 +2,7 @@
 
 // Reads the whole stats tree out of the running game.
 //
-// The write side (StatsUnlock) can already set any path; what was missing was
-// seeing what is there. This walks every leaf the schema in StatsSchema.h
+// Walks every leaf the schema in StatsSchema.h
 // describes and writes `path=value` lines to t7patch.stats.txt, which is the
 // same syntax the write side accepts - so a dump can be edited and fed back.
 //

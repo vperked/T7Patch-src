@@ -11,10 +11,9 @@
 
 // Reading the whole tree, without ever stalling a frame.
 //
-// The first attempt walked the schema recursively inside the UI hook and
-// froze the game: the leaf cap stopped the writing but not the walking, and
-// with emblem icons[1024], backgrounds[800] and weaponstats[100] the
-// expansion runs to millions of DDL calls on the main thread.
+// Walking the schema recursively inside the UI hook freezes the game: with
+// emblem icons[1024], backgrounds[800] and weaponstats[100] the expansion
+// runs to millions of DDL calls on the main thread.
 //
 // So the work is split. Planning expands the schema into a list of recipes
 // and touches nothing in the game. Running then executes a bounded batch of
@@ -39,6 +38,8 @@ namespace
 	constexpr int kMaxPerMember = 8000;
 	constexpr int kBatchSize = 400;
 	constexpr ULONGLONG kFrameBudgetMs = 2;
+	// Roughly a frame at 60 fps between batches.
+	constexpr ULONGLONG kBatchSpacingMs = 16;
 
 	enum class StepKind : unsigned char
 	{
@@ -111,7 +112,7 @@ namespace
 		return std::string(name) + suffix;
 	}
 
-	// ---- planning: schema only, no game calls --------------------------
+	// Planning: schema only, no game calls.
 	void addRecipe(Job& job, const std::string& path, const Step* steps, int count)
 	{
 		if (job.recipes.size() >= kMaxRecipes)
@@ -249,7 +250,7 @@ namespace
 		}
 	}
 
-	// ---- running: a bounded batch per frame ----------------------------
+	// Running: a bounded batch per frame.
 	bool execute(const Recipe& recipe, void* root, void* context, unsigned int* value)
 	{
 		Cursor cursors[kMaxSteps];
@@ -355,8 +356,8 @@ namespace
 			return false;
 		}
 
-		// Only a tree with a baked schema can be walked; guessing one (as an earlier
-		// version did for anything that was not multiplayer) reads the wrong paths.
+		// Only a tree with a baked schema can be walked; guessing one reads the
+		// wrong paths.
 		stats_check::SchemaTables schema;
 		if (!stats_ddl::SchemaFor(slot.tree, schema))
 		{
@@ -422,10 +423,19 @@ namespace stats_editor
 
 	void DrainPending()
 	{
-		// A job in flight takes priority: one bounded batch per frame.
+		// A job in flight takes priority: one bounded batch per frame. This is
+		// called for every UI string, many times a frame, so "per frame" is
+		// enforced by the clock rather than assumed, or the 2 ms budget would be
+		// spent once per call.
 		if (g_job.active)
 		{
-			runBatch();
+			static ULONGLONG nextBatch = 0;
+			const ULONGLONG now = GetTickCount64();
+			if (now >= nextBatch)
+			{
+				nextBatch = now + kBatchSpacingMs;
+				runBatch();
+			}
 			return;
 		}
 

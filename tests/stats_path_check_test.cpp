@@ -4,14 +4,14 @@
 // Two halves, and the first matters more than it looks. Everything under
 // "paths the shipping code writes" is a path the patch or the settings window
 // produces on its own - calling cards, stat edits, rank setting, the per-map
-// stats, liquid divinium. A check that wrongly refuses one of those breaks a
-// working feature silently, with nothing worse than a line in the log to say
-// so, which is a far more expensive mistake than letting a bad entry through.
-// So those cases are here to stay accepted, not to be tightened later.
+// stats. A check that wrongly refuses one of those breaks a working feature
+// silently, with nothing worse than a line in the log to say so, which is a
+// far more expensive mistake than letting a bad entry through. So those cases
+// are here to stay accepted, not to be tightened later.
 //
-// The second half is every mistake the old code acted on instead of refusing:
-// std::atoi read "all" as 0 and wrote that 0 into the stat, "[x]" became index
-// 0, "[-3]" became index -3, and a value over 2^31 arrived saturated.
+// The second half is every malformed entry a std::atoi parse would act on
+// instead of refusing: "all" read as 0, "[x]" as index 0, "[-3]" as index -3,
+// and a value over 2^31 saturated.
 //
 // Nothing here touches the game: the header needs only the baked schema, so
 // this builds and runs on its own. Run it with `.\build.ps1 -Test`.
@@ -69,8 +69,6 @@ namespace
 		++g_failures;
 	}
 
-	// ---- the whole entry, path and value together -----------------------
-	//
 	// Mirrors what applyCustom does in order: parse the value, parse the
 	// path, resolve it against the schema, bound the value by the member.
 	// Returns an empty string when the entry would be written, otherwise the
@@ -124,7 +122,6 @@ namespace
 		}
 	}
 
-	// ---- the digit parsers on their own ---------------------------------
 	void value_is(const char* text, unsigned int expected)
 	{
 		++g_checks;
@@ -177,7 +174,6 @@ namespace
 		}
 	}
 
-	// ---- one step of a path ---------------------------------------------
 	void step_is(const char* text, const char* name, bool indexed, bool wildcard,
 		int index)
 	{
@@ -211,9 +207,7 @@ namespace
 
 int main()
 {
-	// -----------------------------------------------------------------
 	// Paths the shipping code writes. These must stay accepted.
-	// -----------------------------------------------------------------
 
 	// gui/main.cpp kCardEntries: the calling cards switch, 1024 icons and
 	// 800 backgrounds reached by wildcard.
@@ -242,13 +236,11 @@ int main()
 	accepts(mp(), "mp", "unlocks[*]", "255");
 	accepts(mp(), "mp", "musicunlocks[*]", "1");
 
-	// Liquid divinium: the zm tree's only vial member, 8 bits.
+	// The zm tree's only vial member, 8 bits.
 	accepts(zm(), "zm", "vialsowed", "0");
 	accepts(zm(), "zm", "vialsowed", "255");
 
-	// -----------------------------------------------------------------
-	// What the old code acted on instead of refusing.
-	// -----------------------------------------------------------------
+	// Malformed entries, which must be refused rather than acted on.
 
 	// Too wide for the member. vialsowed holds 8 bits.
 	rejects(zm(), "zm", "vialsowed", "256");
@@ -300,9 +292,7 @@ int main()
 	rejects(zm(), "zm", "vialsowed[*]", "1");             // indexing a scalar
 	rejects(zm(), "zm", "vialsowed[0]", "1");
 
-	// -----------------------------------------------------------------
 	// The parsers on their own.
-	// -----------------------------------------------------------------
 	value_is("0", 0);
 	value_is("255", 255);
 	value_is("4294967295", 4294967295u);
@@ -333,8 +323,8 @@ int main()
 	step_refused("[7]");
 	step_refused("");
 
-	// Nothing may follow the index: it used to be dropped without a word, so
-	// `unlocks[3]junk` and `unlocks[3][4]` both wrote element 3.
+	// Nothing may follow the index; otherwise `unlocks[3]junk` and
+	// `unlocks[3][4]` would both write element 3.
 	step_refused("icons[7]junk");
 	step_refused("icons[7][8]");
 	step_refused("icons[7] x");
@@ -342,9 +332,7 @@ int main()
 	step_refused("icons]");
 	step_refused("a]b");
 
-	// -----------------------------------------------------------------
-	// Entries that parsed before and must now be refused.
-	// -----------------------------------------------------------------
+	// The same trailing junk, as whole entries.
 	rejects(mp(), "mp", "unlocks[3]junk", "255");
 	rejects(mp(), "mp", "unlocks[3][4]", "255");
 	rejects(mp(), "mp", "unlocks[3] x", "255");
@@ -356,15 +344,9 @@ int main()
 	accepts(mp(), "mp", "unlocks[3]", "255");
 	accepts(mp(), "mp", "unlocks[*]", "255");
 
-	// -----------------------------------------------------------------
-	// Nested wildcards.
-	//
-	// These were refused outright until a second `[*]` was allowed. The walk
-	// in applyPath always handled them; the refusal was a guard against a path
-	// multiplying into every combination, and that job now belongs to
-	// kMaxExpansion. Every path here is one the patch or the window writes, so
-	// a refusal would silently break a feature.
-	// -----------------------------------------------------------------
+	// Nested wildcards. A path multiplying into every combination is bounded
+	// by kMaxExpansion, not refused. Every path here is one the patch or the
+	// window writes, so a refusal would silently break a feature.
 
 	// Camos: each weapon's own camo challenge counters, 256 x 20 leaves.
 	accepts(mp(), "mp", "itemstats[*]/stats[*]/challengevalue", "65535");
@@ -404,7 +386,35 @@ int main()
 	accepts(huge(), "huge", "big[0]/inner[*]", "1");
 	accepts(huge(), "huge", "big[*]/inner[0]", "1");
 
-	// -----------------------------------------------------------------
+	// Tree tags. The career stats are multiplayer playerstatslist indices,
+	// so they go out as `mp:...` and must reach only the mp tree; an index
+	// written into zombies would change some other stat.
+	const auto tagged = [](const char* entry, const char* wantTag, const char* wantRest)
+	{
+		++g_checks;
+		std::string rest;
+		const std::string tag = stats_check::SplitTreeTag(entry, rest);
+		if (tag != wantTag || rest != wantRest)
+		{
+			fail("tree tag", std::string(entry) + " -> [" + tag + "] [" + rest + "]");
+		}
+	};
+	tagged("mp:playerstatslist[250]/statvalue=5", "mp", "playerstatslist[250]/statvalue=5");
+	tagged("  ZM : vialsowed=3 ", "zm", "vialsowed=3");
+	tagged("cp:allmapsunlocked=1", "cp", "allmapsunlocked=1");
+	tagged("playerstatslist[250]/statvalue=5", "", "playerstatslist[250]/statvalue=5");
+	// Not a tree: the entry is left whole, so the path check refuses it.
+	tagged("xx:vialsowed=3", "", "xx:vialsowed=3");
+	{
+		std::vector<stats_check::PathStep> steps;
+		++g_checks;
+		if (stats_check::ParsePath("xx:vialsowed", steps) &&
+			[&] { const char* why = ""; return stats_check::ResolveSteps(zm(), steps, why) != nullptr; }())
+		{
+			fail("tree tag", "an unknown tag resolved as a path");
+		}
+	}
+
 	if (g_failures == 0)
 	{
 		std::printf("stats path checks: %d checks, all pass\n", g_checks);

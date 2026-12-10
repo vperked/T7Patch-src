@@ -151,9 +151,7 @@ namespace stats_ddl
 		return Walk(parent, out, path, N);
 	}
 
-	// ---------------------------------------------------------------------
 	// Which stats tree to work on
-	// ---------------------------------------------------------------------
 	//
 	// The game keeps one stats tree per session mode, and every tree has a
 	// `playerstatslist[N]/statvalue`, so an index written into the wrong tree
@@ -283,7 +281,7 @@ namespace stats_ddl
 	// context and the root are there; otherwise `slot` still says what was
 	// found, for the "waiting for the stats tree" message.
 	//
-	// Auto keeps the long-standing behaviour: the current mode first, then the
+	// Auto: the current mode first, then the
 	// real modes 0..2, the first with a context winning, its root from the mode
 	// getter or else the file root. A named tree additionally needs the root to
 	// identify as that tree, and also looks at mode 3 (the frontend).

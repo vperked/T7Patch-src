@@ -48,11 +48,21 @@ namespace cfg
 	};
 
 	// Resolves t7patch.conf: an explicit path (file or directory) first, then
-	// next to this executable, then the Black Ops III install Steam reports,
-	// then the usual install locations. The result may not exist yet.
+	// an existing file next to this executable, in any Steam library, or in
+	// the usual install locations. With none on disk it is placed beside
+	// BlackOps3.exe wherever that was found, else next to this executable.
+	// The result may not exist yet.
 	std::wstring findConfig(const std::wstring& explicitPath);
 
 	// Last non-empty line of a text file, or empty. Used to read back what
 	// the patch wrote into t7patch.unlocks.log.
 	std::wstring lastLineOf(const std::wstring& path);
+
+	// The complete lines added to a text file since byte `offset`, which is
+	// moved past them. A file that shrank is read again from the start, so a
+	// log that was cleared or replaced is not missed.
+	std::vector<std::wstring> newLinesOf(const std::wstring& path, std::uint64_t& offset);
+
+	// Size of a file in bytes, 0 when it is not there.
+	std::uint64_t sizeOf(const std::wstring& path);
 }
